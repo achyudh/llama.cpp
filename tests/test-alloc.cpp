@@ -1434,6 +1434,67 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// The buffer-replacement callback sees a backing buffer before the allocator frees it, and measuring a larger
+// graph leaves the allocator and its buffers as they were
+static void test_buffer_realloc_callback_and_measurement() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+
+    auto [small_ctx, small_graph, small_ctx_ptr] = make_context();
+    ggml_tensor * small_out = ggml_dup(small_ctx, make_input_with_size(small_ctx, 32));
+    ggml_gallocr_ptr galloc = allocate_graph(small_graph, small_out, &backend.buffer_type);
+
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+    ggml_backend_buffer_t original      = backend.context->buffers[0];
+    const size_t          original_size = backend.context->allocated_total();
+    auto                  kept          = [&]() {
+        return backend.context->buffers.size() == 1 && backend.context->buffers[0] == original;
+    };
+
+    struct observer {
+        dummy_backend_context * backend;
+        ggml_backend_buffer_t   expected;
+        int                     calls;
+    } state = { backend.context.get(), original, 0 };
+
+    ggml_gallocr_set_buffer_realloc_callback(galloc.get(), [](ggml_backend_buffer_t buffer, void * user_data) {
+        observer & state = *static_cast<observer *>(user_data);
+        // the buffer is still alive when the callback runs
+        GGML_ASSERT(buffer == state.expected);
+        GGML_ASSERT(std::find(state.backend->buffers.begin(), state.backend->buffers.end(), buffer) != state.backend->buffers.end());
+        GGML_ASSERT(ggml_backend_buffer_get_size(buffer) > 0);
+        state.calls++;
+    }, &state);
+
+    // reserving a graph that fits keeps the buffer
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), small_graph));
+    GGML_ASSERT(state.calls == 0 && kept());
+
+    auto [large_ctx, large_graph, large_ctx_ptr] = make_context();
+    ggml_tensor * large_inp = make_input_with_size(large_ctx, 4096);
+    ggml_tensor * large_out = ggml_dup(large_ctx, large_inp);
+    ggml_set_output(large_out);
+    ggml_build_forward_expand(large_graph, large_out);
+
+    // measuring does not allocate, replace the buffer or disturb the reserved graph
+    size_t measured = 0;
+    ggml_gallocr_reserve_n_size(galloc.get(), large_graph, nullptr, nullptr, &measured);
+    GGML_ASSERT(measured > original_size && state.calls == 0);
+    GGML_ASSERT(backend.context->allocated_total() == original_size && kept());
+    GGML_ASSERT(large_inp->data == nullptr && large_out->data == nullptr);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), small_graph));
+    GGML_ASSERT(state.calls == 0 && kept());
+
+    // growing replaces the buffer, once
+    GGML_ASSERT(ggml_gallocr_reserve(galloc.get(), large_graph));
+    GGML_ASSERT(state.calls == 1 && backend.context->allocated_total() == measured);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), large_graph));
+    GGML_ASSERT(state.calls == 1);
+
+    // freeing the allocator is not a replacement
+    galloc.reset();
+    GGML_ASSERT(state.calls == 1 && backend.context->buffers.empty());
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1449,6 +1510,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_buffer_realloc_callback_and_measurement", test_buffer_realloc_callback_and_measurement);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
