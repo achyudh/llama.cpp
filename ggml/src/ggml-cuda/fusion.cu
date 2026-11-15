@@ -1726,6 +1726,11 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     return n_pre + n - 1;
 }
 
+// the fused conv state kernels have no dilation (ggml_ssm_conv_dilated)
+static bool ggml_cuda_ssm_conv_dilated(const ggml_tensor * conv) {
+    return ggml_get_op_params_i32(conv, 0) > 1;
+}
+
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
 static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1850,7 +1855,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     const ggml_tensor * conv = cgraph->nodes[k];
     const ggml_tensor * w    = conv->src[1];
     const ggml_tensor * out  = cgraph->nodes[k + 1];
-    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+    if (conv->op != GGML_OP_SSM_CONV || ggml_cuda_ssm_conv_dilated(conv) || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
         w->ne[0] != K || w->ne[1] != C || out->op != GGML_OP_RESHAPE || out->src[0] != conv || out->ne[0] != C || out->ne[1] != Ts*S) {
         return 0;
     }
@@ -2045,7 +2050,7 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 
     if (cat->src[0] != win || ggml_get_op_params_i32(cat, 0) != 1 || tail->src[0] != cat || tail->view_src != cat ||
         nd[5]->src[0] != tail || nd[5]->src[1] != store || nd[6]->src[0] != cat || nd[7]->src[0] != nd[6] ||
-        conv->src[0] != nd[7] || silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        conv->src[0] != nd[7] || silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || ggml_cuda_ssm_conv_dilated(conv)) {
         return 0;
     }
 
@@ -2142,7 +2147,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
 
     if (ggml_get_op_params_i32(cat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE || tail->src[0] != cat || tail->view_src != cat ||
         nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat || silu->src[0] != conv ||
-        ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || ggml_cuda_ssm_conv_dilated(conv)) {
         return 0;
     }
 
@@ -2271,7 +2276,8 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
     }
     ggml_tensor *       silu = cgraph->nodes[silu_idx];
     const ggml_tensor * conv = cgraph->nodes[silu_idx - 1];
-    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || conv->op != GGML_OP_SSM_CONV) {
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || conv->op != GGML_OP_SSM_CONV ||
+            ggml_cuda_ssm_conv_dilated(conv)) {
         return;
     }
 

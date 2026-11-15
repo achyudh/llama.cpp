@@ -5571,6 +5571,30 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV with a dilation, alone or with its SILU (fused in the CUDA backend)
+struct test_ssm_conv_dilated : public test_case {
+    const std::array<int64_t, 4> ne_a;
+    const std::array<int64_t, 4> ne_b;
+    const int dilation;
+    const bool silu;
+
+    bool run_whole_graph() override { return silu; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne_a, ne_b, dilation, silu);
+    }
+
+    test_ssm_conv_dilated(std::array<int64_t, 4> ne_a, std::array<int64_t, 4> ne_b, int dilation, bool silu)
+        : ne_a(ne_a), ne_b(ne_b), dilation(dilation), silu(silu) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
+        ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
+        ggml_tensor * out = ggml_ssm_conv_dilated(ctx, a, b, dilation);
+        return silu ? ggml_silu(ctx, out) : out;
+    }
+};
+
 // GGML_OP_SSM_CONV + GGML_OP_ADD (channel-wise bias, optional) + GGML_OP_UNARY(SILU) (fused operation)
 struct test_ssm_conv_bias_silu : public test_case {
     const ggml_type type;
@@ -14239,6 +14263,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // dilated (the PLE conv of Qwen4Exp: 4 taps 3 tokens apart)
+    for (int64_t n_t : {1, 5, 64}) {
+        for (int64_t n_s : {1, 2}) {
+            for (bool silu : {false, true}) {
+                test_cases.emplace_back(new test_ssm_conv_dilated({9 + n_t, 1024, n_s, 1}, {4, 1024, 1, 1}, 3, silu));
+            }
+        }
+    }
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)
