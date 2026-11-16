@@ -168,6 +168,12 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_top_k_cells_probe = {
+    /*.op               =*/ LLM_FUSED_OP_TOP_K_CELLS,
+    /*.name             =*/ "top-k cell lists",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -363,6 +369,9 @@ llama_context::llama_context(
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+
+    cparams.fused_top_k_cells = true;
+    cparams.auto_ftkc         = hparams.indexer_top_k > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -809,6 +818,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fcdw) {
         resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
         cparams.auto_fcdw = false;
+    }
+
+    // the lists replace the fused mask in flash attention: the list op and the attention that reads them
+    if (cparams.auto_ftkc) {
+        cparams.fused_top_k_cells = cparams.flash_attn && cparams.fused_top_k_mask;
+        LLAMA_LOG_INFO("%s: resolving top-k cell list support:\n", func);
+        resolve(llm_fused_op_top_k_cells_probe, cparams.fused_top_k_cells);
+        cparams.auto_ftkc = false;
     }
 
     return fa_auto_disabled;

@@ -906,7 +906,8 @@ public:
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+        // the cell lists of ggml_top_k_cells (cparams.fused_top_k_cells) take the selection instead
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask || cparams.fused_top_k_cells) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
@@ -1196,8 +1197,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
-        res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
+        // as cell lists [n_sel, n_tokens] for flash attention, or as a mask [n_kv, n_tokens]
+        const bool cells = cparams.fused_top_k_cells && cparams.flash_attn;
+        ggml_tensor * sel  = cells ?
+            ggml_top_k_cells(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs) :
+            ggml_top_k_mask (ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+        res->add_fused_node({cells ? LLM_FUSED_OP_TOP_K_CELLS : LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
         return sel;
@@ -1318,9 +1323,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
-        // the selection replaces the kq_mask: split it into the streams of the K view
+        // the selection replaces the kq_mask (or is cell lists, ggml_top_k_cells): split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
-        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        GGML_ASSERT((sel->type == GGML_TYPE_I32 ? sel->ne[0] == n_sel : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
