@@ -232,8 +232,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             ple_rows = ple_w->tensor->ne[1];
         }
 
-        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+        const int64_t ple_width = create_ngram_bias_exl3(ml);
+        per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), { ple_width, ple_rows },
+                                           TENSOR_READ_LAZY | (exl3_ngram_bits ? llama_model_loader::TENSOR_EXL3 : 0));
+        if (exl3_ngram_bits && per_layer_tok_embd->type != GGML_TYPE_I16) {
+            throw std::runtime_error("EXL3 n-gram packed table must be I16");
+        }
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -1636,10 +1640,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return emb ? emb->ne[1] == params.ubatch.n_tokens :
+            rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * emb  = nullptr;   // EXL3 n-gram table: the rows decoded on the host, F16 [ple_head_dim * ple_n_heads, n_tokens]
 
     const llama_model & model;
 
@@ -1648,6 +1654,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<ggml_fp16_t> decoded;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1723,6 +1730,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (emb) {
+        // get_ngram_rows prefetches the unique rows itself
+        decoded.resize(idx.size()*hparams.ple_head_dim);
+        model.get_ngram_rows(idx.data(), idx.size(), decoded.data(), decoded.size());
+        ggml_backend_tensor_set(emb, decoded.data(), 0, decoded.size()*sizeof(ggml_fp16_t));
+        return;
+    }
+
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
@@ -1782,6 +1797,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+
+    if (model.exl3_ngram_bits) {
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(ple_inp->emb);
+        ggml_tensor * emb = ggml_cast(ctx0, ple_inp->emb, GGML_TYPE_F32);
+        res->add_input(std::move(ple_inp));
+        cb(emb, "ple_embd", -1);
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);

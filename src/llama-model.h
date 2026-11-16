@@ -845,6 +845,13 @@ struct llama_model {
     };
     std::unordered_map<const ggml_tensor *, exl3_weight> exl3;
 
+    // EXL3 n-gram table (llama-model-exl3.cpp): per_layer_tok_embd holds packed rows, decoded on the host with the
+    // per-head F16 bias; exl3_ngram_bits is 0 for a plain table
+    int exl3_ngram_bits = 0;
+
+    // decodes each unique requested row once into out [ple_head_dim, n_rows]; returns the number of unique rows
+    size_t get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp16_t * out, size_t out_elements) const;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -932,6 +939,7 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+    struct ggml_tensor * per_layer_tok_embd_bias = nullptr; // EXL3 n-gram table only
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;
@@ -1173,6 +1181,10 @@ struct llama_model_base : public llama_model {
     using exl3_loader_t = std::function<ggml_tensor *(const LLM_TN_IMPL &, std::initializer_list<int64_t>, int)>;
     bool create_tensor_exl3(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
             int flags, const exl3_loader_t & load, ggml_tensor *& packed);
+
+    // for a GGUF with an EXL3 n-gram table: checks its codec, creates the head bias and returns the width of a packed
+    // row in I16 words; otherwise returns ple_head_dim
+    int64_t create_ngram_bias_exl3(llama_model_loader & ml);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

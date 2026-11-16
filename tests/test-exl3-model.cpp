@@ -21,6 +21,8 @@
 static ggml_backend_device test_device;
 static ggml_backend_buffer_type test_buft;
 static ggml_backend_dev_t cpu_device;
+// set when the compressed fixture has an EXL3 n-gram table: lazy rows, and tokens that repeat so the hash windows differ
+static bool ngram_inputs = false;
 static const char * device_name(ggml_backend_dev_t) { return "EXL3-test-device"; }
 static const char * buffer_name(ggml_backend_buffer_type_t) { return "EXL3-test-buffer"; }
 static enum ggml_backend_dev_type device_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
@@ -83,6 +85,7 @@ static llama_model * load(const char * file, bool device) {
     p.load_mtp = true;
     p.load_mode = LLAMA_LOAD_MODE_MMAP;
     p.check_tensors = true;
+    if (ngram_inputs) { p.lazy_mode = LLAMA_LAZY_MODE_ON; }
     auto * m = llama_model_load_from_file(file, p);
     if (!m) { throw std::runtime_error("model load failed"); }
     return m;
@@ -105,7 +108,8 @@ static std::vector<float> run(llama_model * model, int rows, bool mtp, size_t ca
         llama_batch_ext_clear(batch);
         const int count = std::min(rows, 10-start);
         for (int j = 0; j < count; ++j) {
-            const int id = llama_batch_ext_add_token(batch, 0, (start+j)*7 % 128);
+            const int32_t tokens[] = {0,7,0,14,0,0,21,28,0,35};
+            const int id = llama_batch_ext_add_token(batch, 0, ngram_inputs ? tokens[start+j] : (start+j)*7 % 128);
             const llama_pos pos[] = { start+j, start+j, start+j, 0 };
             assert(id >= 0 && llama_batch_ext_set_pos(batch, id, pos));
             if (mtp) { assert(llama_batch_ext_set_embd_state(batch, id, {h.data(), 1, h.size()})); }
@@ -150,6 +154,10 @@ static int test_main(int argc, char ** argv) {
         if (level >= GGML_LOG_LEVEL_WARN) { fputs(text, stderr); }
     }, nullptr);
     init_device();
+    {
+        gguf_context_ptr meta(gguf_init_from_file(argv[1], {true, nullptr}));
+        ngram_inputs = meta && gguf_find_key(meta.get(), "exl3.ngram.bits") >= 0;
+    }
     auto * quant = load(argv[1], false);
     auto * ref = load(argv[2], false);
     auto load_params = llama_model_default_params();
@@ -187,6 +195,11 @@ static int test_main(int argc, char ** argv) {
     params.n_gpu_layers = 0; params.load_mtp = true; params.load_mode = LLAMA_LOAD_MODE_NONE;
     auto * roundtrip = llama_model_load_from_file(path.c_str(), params);
     assert(roundtrip && roundtrip->exl3.size() == quant->exl3.size());
+    assert(roundtrip->exl3_ngram_bits == quant->exl3_ngram_bits);
+    if (quant->exl3_ngram_bits) {
+        compare_tensors(quant->per_layer_tok_embd, roundtrip->per_layer_tok_embd);
+        compare_tensors(quant->per_layer_tok_embd_bias, roundtrip->per_layer_tok_embd_bias);
+    }
     for (const auto & entry : quant->exl3) {
         const auto found = std::find_if(roundtrip->exl3.begin(), roundtrip->exl3.end(), [&](const auto & other) {
             return !strcmp(entry.first->name, other.first->name);
