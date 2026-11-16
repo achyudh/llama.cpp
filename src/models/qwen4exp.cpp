@@ -342,10 +342,20 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         load_block(il, mtp_flags);
 
         auto & nextn = layers[il].nextn;
-        nextn.eh_proj      = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,      "weight", il), { 2*n_embd, n_embd }, mtp_flags);
+        const auto embedding = tn(LLM_TENSOR_NEXTN_EH_PROJ, "embedding.weight", il);
+        if (ml.get_weight(embedding.str().c_str()) || gguf_find_tensor(ml.metadata, embedding.str().c_str()) >= 0) {
+            if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il).str().c_str())) {
+                throw std::runtime_error("MTP cannot contain both combined and separate input projections");
+            }
+            nextn.fc_embedding = create_tensor(embedding, { n_embd, n_embd }, mtp_flags);
+            nextn.fc_hidden = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "hidden.weight", il), { n_embd, n_embd }, mtp_flags);
+        } else {
+            nextn.eh_proj = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il), { 2*n_embd, n_embd }, mtp_flags);
+        }
         nextn.enorm        = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,        "weight", il), { n_embd }, mtp_flags);
-        // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP)
-        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags);
+        // one RMS over the whole hc*n_embd trunk residual, not per hc stream (as in the reference MTP); EXL3 imports store
+        // the gammas as [n_embd, hc], the same order
+        nextn.hnorm        = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,        "weight", il), { hc_dim }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_NORM, "weight", il), { n_embd, hc }, mtp_flags | TENSOR_ALLOW_RESHAPE);
         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
@@ -649,7 +659,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
+    GGML_ASSERT((layer.nextn.eh_proj || (layer.nextn.fc_embedding && layer.nextn.fc_hidden)) &&
+            layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.hc_head_norm &&
             "MTP block missing, load the model with MTP enabled");
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_nextn());
@@ -698,10 +709,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
-    // one matmul over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns each
-    ggml_tensor * eh_in  = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens));
-    res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+    ggml_tensor * res_hc = nullptr;
+    if (layer.nextn.eh_proj) {
+        // one matmul over all hc*n_tokens rows: a 3D input runs as n_tokens matmuls of hc columns each
+        ggml_tensor * eh_in = ggml_concat(ctx0, e_norm, h_norm, 0); // [2*n_embd, hc, n_tokens]
+        res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, eh_in, 2*n_embd, hc*n_tokens));
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+    } else {
+        // EXL3 quantizes the embedding and hidden halves of eh_proj as separate projections
+        res_hc = ggml_add(ctx0, build_lora_mm(layer.nextn.fc_embedding, e_norm), build_lora_mm(layer.nextn.fc_hidden, h_norm));
+    }
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);

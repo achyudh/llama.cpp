@@ -1921,7 +1921,8 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * res = model.exl3.count(w) ? build_exl3_mm(w, cur_mm) :
+        ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
@@ -2008,7 +2009,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots
-    ggml_tensor * res = slots == nullptr ?
+    // EXL3 experts are not in the MoE cache (llama_context disables it for them)
+    GGML_ASSERT(slots == nullptr || !model.exl3.count(w));
+    ggml_tensor * res = model.exl3.count(w) ? build_exl3_mm_id(w, cur_mm, ids) :
+        slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
@@ -2616,6 +2620,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
         }
+    }
+
+    // the EXL3 expert ops take contiguous ids; copied after the weights are gathered, which keeps the topk-moe pattern
+    if (!ggml_is_contiguous(selected_experts) && (model.exl3.count(up_exps) || model.exl3.count(gate_exps) ||
+                                                   model.exl3.count(down_exps) || model.exl3.count(gate_up_exps))) {
+        selected_experts = ggml_cont(ctx0, selected_experts);
     }
 
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)

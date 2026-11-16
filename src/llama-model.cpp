@@ -2570,6 +2570,14 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    ggml_tensor * packed = nullptr;
+    const auto load = [&](const LLM_TN_IMPL & name, std::initializer_list<int64_t> shape, int tensor_flags) {
+        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
+            buft_list_layer, name, shape, tensor_flags);
+    };
+    if (create_tensor_exl3(ml, tn, ne, flags, load, packed)) {
+        return packed;
+    }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
@@ -3897,7 +3905,8 @@ llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader
         if (ml.get_weight(tn(trunk_probe, "weight", 0).str().c_str()) == nullptr) {
             trunk = TENSOR_NOT_REQUIRED;
         }
-        if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) == nullptr) {
+        if (ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) == nullptr &&
+            ml.get_weight(tn(LLM_TENSOR_NEXTN_EH_PROJ, "embedding.weight", hparams.n_layer()).str().c_str()) == nullptr) {
             mtp = TENSOR_NOT_REQUIRED;
         }
     }

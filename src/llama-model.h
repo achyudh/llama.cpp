@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -246,6 +247,8 @@ struct llama_layer_zaya1 {
 
 struct llama_layer_nextn {
     struct ggml_tensor * eh_proj               = nullptr;
+    struct ggml_tensor * fc_embedding          = nullptr; // EXL3: eh_proj split into its embedding and hidden halves
+    struct ggml_tensor * fc_hidden             = nullptr;
     struct ggml_tensor * embed_tokens          = nullptr;
     struct ggml_tensor * enorm                 = nullptr;
     struct ggml_tensor * hnorm                 = nullptr;
@@ -833,6 +836,15 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    struct exl3_weight {
+        ggml_tensor * suh;
+        ggml_tensor * svh;
+        int bits_x2;
+        llm_tensor tensor;
+        bool gdn;
+    };
+    std::unordered_map<const ggml_tensor *, exl3_weight> exl3;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -1155,6 +1167,12 @@ struct llama_model_base : public llama_model {
     virtual ~llama_model_base() = default;
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // EXL3 banks (llama-model-exl3.cpp): when the GGUF has an EXL3 rate for tn, creates its packed weight and scale
+    // vectors through load, records them in exl3 and returns true
+    using exl3_loader_t = std::function<ggml_tensor *(const LLM_TN_IMPL &, std::initializer_list<int64_t>, int)>;
+    bool create_tensor_exl3(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
+            int flags, const exl3_loader_t & load, ggml_tensor *& packed);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

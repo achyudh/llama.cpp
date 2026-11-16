@@ -1246,6 +1246,16 @@ struct llm_graph_context {
                      bool   cached = true,
                       int   il     = -1) const;
 
+    // EXL3 forms of the two above, for weights in llama_model::exl3 (llama-graph-exl3.cpp)
+    ggml_tensor * build_exl3_mm(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
+    ggml_tensor * build_exl3_mm_id(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * ids) const;
+
     // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 

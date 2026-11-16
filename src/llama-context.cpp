@@ -645,7 +645,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0) {
+        if (cparams.moe_cache_size > 0 && !model.exl3.empty()) {
+            LLAMA_LOG_WARN("%s: the MoE cache does not support EXL3 experts, it is disabled\n", __func__);
+        } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
@@ -3536,7 +3538,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    const bool exl3 = node->op == GGML_OP_MUL_MAT_EXL3;
+    if ((!exl3 && node->op != GGML_OP_MUL_MAT_ID) ||
+        (node->src[0] != dst && (!exl3 || (node->src[2] != dst && node->src[3] != dst)))) {
         return false;
     }
 
@@ -3545,7 +3549,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    const ggml_tensor * ids = node->src[2];
+    const ggml_tensor * ids = node->src[exl3 ? 4 : 2];
+    if (!ids) {
+        return false;
+    }
     if (ggml_nelements(ids) == 0) {
         return true;
     }
@@ -3598,7 +3605,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
         const size_t offset  = next*expert_size;
-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+        const size_t padding = !exl3 && last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);

@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
+#include "ggml-exl3.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -448,6 +449,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);
         }
+        case GGML_OP_MUL_MAT_EXL3:
+            return ggml_exl3_op_supported(op);
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return

@@ -393,6 +393,9 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+llama_build_and_test(test-exl3.cpp LINK ggml)
+target_include_directories(test-exl3 PRIVATE ../ggml/src)
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
@@ -466,3 +469,6 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+llama_build(test-exl3-model.cpp LINK llama)
+target_include_directories(test-exl3-model PRIVATE ../ggml/src)
