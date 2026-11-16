@@ -3230,6 +3230,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+
+    // cell lists (I32, ggml_top_k_cells) select the K/V rows of each query in place of a mask
+    ggml_tensor * kq_cells = kq_mask && kq_mask->type == GGML_TYPE_I32 ? kq_mask : nullptr;
+    GGML_ASSERT(use_flash_attn || kq_cells == nullptr);
+    kq_mask = kq_cells ? nullptr : kq_mask;
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 
@@ -3262,7 +3267,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        if (kq_cells) {
+            ggml_flash_attn_ext_set_cells(cur, kq_cells);
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_CELLS, cur, il});
+        } else {
+            ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {
