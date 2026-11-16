@@ -2571,11 +2571,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
     ggml_tensor * packed = nullptr;
-    const auto load = [&](const LLM_TN_IMPL & name, std::initializer_list<int64_t> shape, int tensor_flags) {
-        return ml.create_tensor(hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list,
-            buft_list_layer, name, shape, tensor_flags);
-    };
-    if (create_tensor_exl3(ml, tn, ne, flags, load, packed)) {
+    const exl3_buft_lists lists = { &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer };
+    if (create_tensor_exl3(ml, tn, ne, flags, lists, packed)) {
         return packed;
     }
     ggml_tensor * t = ml.create_tensor(

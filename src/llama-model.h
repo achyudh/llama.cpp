@@ -7,13 +7,15 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
-#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// as in llama-model-loader.h
+using buft_list_t = std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_type_t>>;
 
 struct llama_cparams;
 struct llama_ubatch;
@@ -1177,10 +1179,16 @@ struct llama_model_base : public llama_model {
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
     // EXL3 banks (llama-model-exl3.cpp): when the GGUF has an EXL3 rate for tn, creates its packed weight and scale
-    // vectors through load, records them in exl3 and returns true
-    using exl3_loader_t = std::function<ggml_tensor *(const LLM_TN_IMPL &, std::initializer_list<int64_t>, int)>;
+    // vectors, records them in exl3 and returns true. A dense bank goes to the first device that runs it, experts
+    // stay in host memory.
+    struct exl3_buft_lists {
+        const buft_list_t * cpu;
+        const buft_list_t * input;
+        const buft_list_t * output;
+        const buft_list_t * layer;
+    };
     bool create_tensor_exl3(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne,
-            int flags, const exl3_loader_t & load, ggml_tensor *& packed);
+            int flags, const exl3_buft_lists & lists, ggml_tensor *& packed);
 
     // for a GGUF with an EXL3 n-gram table: checks its codec, creates the head bias and returns the width of a packed
     // row in I16 words; otherwise returns ple_head_dim

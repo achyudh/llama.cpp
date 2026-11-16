@@ -160,3 +160,13 @@ static __device__ __forceinline__ float get_alibi_slope(
 
     return powf(base, exph);
 }
+
+// a*b rounded on its own, never contracted into an fma with a later add (HIP's __fmul_rn is a plain product)
+static __device__ __forceinline__ float ggml_cuda_fmul_rn(const float a, const float b) {
+#if defined(GGML_USE_HIP)
+#pragma clang fp contract(off)
+    return a * b;
+#else
+    return __fmul_rn(a, b);
+#endif // defined(GGML_USE_HIP)
+}

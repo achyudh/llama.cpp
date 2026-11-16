@@ -3,17 +3,56 @@
 #include "llama-impl.h"
 #include "llama-model-loader.h"
 
+#include "ggml-cpp.h"
 #include "ggml-exl3.h"
 
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
+// the first device buffer type in list whose device runs an EXL3 projection of this shape, or null
+static ggml_backend_buffer_type_t exl3_device_buft(const buft_list_t * list, int64_t k, int64_t n, int bits_x2, int64_t experts) {
+    // LLAMA_EXL3_DENSE_HOST=1 keeps dense banks in host memory, to compare placements
+    static const bool host = getenv("LLAMA_EXL3_DENSE_HOST") && atoi(getenv("LLAMA_EXL3_DENSE_HOST"));
+    if (!list || host) {
+        return nullptr;
+    }
+    ggml_init_params params = { ggml_tensor_overhead()*8, nullptr, true };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        throw std::runtime_error("failed to create ggml context");
+    }
+    const int64_t words = (k/16)*(n/16)*(ggml_exl3_tile_size(bits_x2)/2);
+    ggml_tensor * w   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I16, words, 1, experts);
+    ggml_tensor * su  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, k, 1, experts);
+    ggml_tensor * sv  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, n, 1, experts);
+    ggml_tensor * x   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, 1);
+    ggml_tensor * ids = experts > 1 ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, 1) : nullptr;
+    ggml_tensor * op  = ggml_mul_mat_exl3(ctx.get(), w, su, sv, x, ids, bits_x2);
+    if (!op) {
+        return nullptr;
+    }
+    for (const auto & [dev, buft] : *list) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || ggml_backend_buft_is_host(buft)) {
+            break;
+        }
+        // a dummy buffer lets supports_op check the buffer type, as in the loader's weight probe
+        w->buffer = ggml_backend_buft_alloc_buffer(buft, 0);
+        const bool supported = ggml_backend_dev_supports_op(dev, op);
+        ggml_backend_buffer_free(w->buffer);
+        w->buffer = nullptr;
+        if (supported) {
+            return buft;
+        }
+    }
+    return nullptr;
+}
+
 // An EXL3 weight is stored as three tensors: the packed trellis words (I16 [words, 1, experts]) and the F16 input and
 // output scale vectors suh [k, 1, experts] and svh [n, 1, experts]. The GGUF marks it with a per-tensor rate key,
 // exl3.<name>.bits_x2.
 bool llama_model_base::create_tensor_exl3(llama_model_loader & ml, const LLM_TN_IMPL & tn,
-        const std::initializer_list<int64_t> & ne, int flags, const exl3_loader_t & load, ggml_tensor *& packed) {
+        const std::initializer_list<int64_t> & ne, int flags, const exl3_buft_lists & lists, ggml_tensor *& packed) {
     const std::string rate_key = "exl3." + tn.str() + ".bits_x2";
     const int64_t rate_id = gguf_find_key(ml.metadata, rate_key.c_str());
     if (rate_id < 0) {
@@ -59,10 +98,40 @@ bool llama_model_base::create_tensor_exl3(llama_model_loader & ml, const LLM_TN_
             throw std::runtime_error(format("invalid EXL3 tensor type: %s", entry.first.c_str()));
         }
     }
-    const int exl3_flags = (flags & ~TENSOR_ALLOW_RESHAPE) | llama_model_loader::TENSOR_EXL3;
-    packed = load(tn, {words, 1, e}, exl3_flags);
-    auto * suh = load(su_name, {k, 1, e}, exl3_flags);
-    auto * svh = load(sv_name, {n, 1, e}, exl3_flags);
+
+    // dense banks and, with LLAMA_EXL3_MTP_DEVICE=1, the MTP experts run on the device; trunk experts stay in host
+    // memory and are copied in when used
+    static const bool mtp_device = [] {
+        const char * value = getenv("LLAMA_EXL3_MTP_DEVICE");
+        if (value && strcmp(value, "0") && strcmp(value, "1")) {
+            throw std::invalid_argument("LLAMA_EXL3_MTP_DEVICE must be 0 or 1");
+        }
+        return value && !strcmp(value, "1");
+    }();
+    const bool mtp_experts = mtp_device && e > 1 && !(flags & TENSOR_SKIP) &&
+        tn.bid >= (int32_t) hparams.n_layer() && tn.bid < (int32_t) hparams.n_layer_all;
+    buft_list_t device_list;
+    if (e == 1 || mtp_experts) {
+        const llm_tensor_layer layer = llm_tensor_info_for(tn.tensor).layer;
+        const buft_list_t * list = layer == LLM_TENSOR_LAYER_INPUT ? lists.input :
+            layer == LLM_TENSOR_LAYER_OUTPUT ? lists.output : lists.layer;
+        if (auto * buft = exl3_device_buft(list, k, n, int(rate), e)) {
+            device_list.emplace_back(ggml_backend_buft_get_device(buft), buft);
+        } else if (mtp_experts) {
+            throw std::runtime_error("no device supports the resident EXL3 MTP bank: " + tn.str());
+        }
+    }
+    const int exl3_flags = (flags & ~TENSOR_ALLOW_RESHAPE) | llama_model_loader::TENSOR_EXL3 |
+        (device_list.empty() ? 0 : llama_model_loader::TENSOR_EXL3_DEVICE);
+    auto load = [&](const LLM_TN_IMPL & name, std::initializer_list<int64_t> shape) {
+        if (!device_list.empty()) {
+            return ml.create_tensor(hparams, lists.cpu, &device_list, &device_list, &device_list, name, shape, exl3_flags);
+        }
+        return ml.create_tensor(hparams, lists.cpu, lists.input, lists.output, lists.layer, name, shape, exl3_flags);
+    };
+    packed = load(tn, {words, 1, e});
+    auto * suh = load(su_name, {k, 1, e});
+    auto * svh = load(sv_name, {n, 1, e});
     if (packed) {
         if (!suh || !svh) {
             throw std::runtime_error(format("incomplete EXL3 bank: %s", tn.str().c_str()));
