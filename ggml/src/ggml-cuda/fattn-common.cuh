@@ -1247,7 +1247,8 @@ static __global__ void flash_attn_stream_k_fixup_general(
     *dst = fattn_normalize(dst_val, rowsum);
 }
 
-template<int D> // D == head size
+// zero_empty: a row with no visible K/V in any part is 0 instead of NaN (a sparse row whose list is empty)
+template<int D, bool zero_empty = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_combine_results(
         const float  * VKQ_parts_ptr,
@@ -1291,6 +1292,11 @@ static __global__ void flash_attn_combine_results(
     float kqmax = meta[0].x;
     for (int l = 1; l < parallel_blocks; ++l) {
         kqmax = max(kqmax, meta[l].x);
+    }
+
+    if (zero_empty && kqmax == -INFINITY) {
+        dst[tid] = 0.0f;
+        return;
     }
 
     float VKQ_numerator   = 0.0f;
