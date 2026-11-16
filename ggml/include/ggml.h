@@ -2345,6 +2345,13 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // The K/V rows each query attends, as lists instead of a mask (which must be NULL, as must kv_rows): cells I32
+    // [n_list, n_queries, 1, ne3], each row in ascending order and padded with -1 (see ggml_top_k_cells). Sets n_kv_max
+    // to n_list.
+    GGML_API void ggml_flash_attn_ext_set_cells(
+            struct ggml_tensor * a,
+            struct ggml_tensor * cells);
+
     GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
@@ -2627,6 +2634,16 @@ extern "C" {
     // picks and cells out of range are skipped
     //
     GGML_API struct ggml_tensor * ggml_top_k_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // ggml_top_k_mask as lists: res I32 [n_top*n_blk + n_extra, ne1, ne2, ne3], row i holds in ascending order the
+    // cells c that ggml_top_k_mask keeps with a finite mask value, then -1
+    GGML_API struct ggml_tensor * ggml_top_k_cells(
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * top_k,

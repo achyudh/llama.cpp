@@ -2765,6 +2765,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_FLASH_ATTN_EXT: {
+        if (op->src[6] != nullptr) {
+            return {false, "FLASH_ATTN_EXT with cell lists (ggml_flash_attn_ext_set_cells) is not supported"};
+        }
         float scale = 1.0f;
         float max_bias = 0.0f;
         float logit_softcap = 0.0f;

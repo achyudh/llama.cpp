@@ -8,6 +8,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-sparse.cuh"
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -1182,9 +1183,47 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
-size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+// Cell lists (ggml_flash_attn_ext_set_cells) that the sparse kernel does not take become a mask after the stock kernel's
+// scratch: fattn_from_cells holds dst with that mask instead of the lists.
+struct fattn_from_cells {
+    ggml_tensor dst;
+    ggml_tensor mask;
+    size_t      size;
 
+    fattn_from_cells(const ggml_tensor * fa) {
+        const ggml_tensor * cells = fa->src[GGML_FA_SRC_CELLS];
+        dst  = *fa;
+        mask = *cells;
+        mask.view_src = nullptr;
+        mask.type  = GGML_TYPE_F16;
+        mask.ne[0] = fa->src[1]->ne[1];
+        mask.nb[0] = sizeof(half);
+        mask.nb[1] = mask.ne[0]*sizeof(half);
+        mask.nb[2] = mask.nb[1]*mask.ne[1];
+        mask.nb[3] = mask.nb[2]*mask.ne[2];
+        dst.src[3] = &mask;
+        dst.src[GGML_FA_SRC_CELLS] = nullptr;
+        size = GGML_PAD(ggml_nbytes(&mask), 256);
+    }
+};
+
+static __global__ void fattn_cells_to_mask(const int32_t * __restrict__ cells, const int n_list, half * __restrict__ out,
+        const int n_cols) {
+    const int32_t * list = cells + (int64_t) blockIdx.x*n_list;
+    half          * o    = out   + (int64_t) blockIdx.x*n_cols;
+    for (int j = threadIdx.x; j < n_cols; j += blockDim.x) {
+        o[j] = __float2half(-INFINITY);
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < n_list; j += blockDim.x) {
+        const int32_t c = list[j];
+        if (c >= 0 && c < n_cols) {
+            o[c] = __float2half(0.0f);
+        }
+    }
+}
+
+static size_t fattn_stock_alloc_size(int device, const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -1221,8 +1260,36 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+
+    if (ggml_cuda_fattn_sparse_supported(device, dst)) {
+        return ggml_nbytes(dst);
+    }
+    if (dst->src[GGML_FA_SRC_CELLS]) {
+        fattn_from_cells w(dst);
+        return GGML_PAD(fattn_stock_alloc_size(device, &w.dst), 256) + w.size;
+    }
+    return fattn_stock_alloc_size(device, dst);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_cuda_fattn_sparse_supported(ctx.device, dst)) {
+        ggml_cuda_flash_attn_ext_sparse(ctx, dst);
+        return;
+    }
+    if (dst->src[GGML_FA_SRC_CELLS]) {
+        const ggml_tensor * cells = dst->src[GGML_FA_SRC_CELLS];
+        fattn_from_cells w(dst);
+        w.mask.data = (char *) dst->data + GGML_PAD(fattn_stock_alloc_size(ctx.device, &w.dst), 256);
+        GGML_ASSERT(ggml_nrows(cells) <= INT32_MAX && w.mask.ne[0] <= INT32_MAX);
+        fattn_cells_to_mask<<<(unsigned) ggml_nrows(cells), 256, 0, ctx.stream()>>>((const int32_t *) cells->data,
+            (int) cells->ne[0], (half *) w.mask.data, (int) w.mask.ne[0]);
+        CUDA_CHECK(cudaGetLastError());
+        ggml_cuda_flash_attn_ext(ctx, &w.dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
@@ -1239,5 +1306,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_cuda_fattn_sparse_supported(device, dst)) {
+        return true;
+    }
+    if (dst->src[GGML_FA_SRC_CELLS]) {
+        fattn_from_cells w(dst);
+        return ggml_cuda_get_best_fattn_kernel(device, &w.dst) != BEST_FATTN_KERNEL_NONE;
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }

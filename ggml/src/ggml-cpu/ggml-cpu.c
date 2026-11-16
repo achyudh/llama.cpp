@@ -3211,6 +3211,13 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
+
+                        // cell lists become a mask at the end of the work buffer
+                        const struct ggml_tensor * cells = node->src[GGML_FA_SRC_CELLS];
+                        if (cells) {
+                            cur += node->src[1]->ne[1]*cells->ne[1]*cells->ne[3]*sizeof(ggml_fp16_t);
+                            cur += CACHE_LINE_SIZE;
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

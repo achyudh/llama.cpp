@@ -275,6 +275,9 @@ static inline void ggml_bitset_clear(ggml_bitset_t * bitset, size_t i) {
 
 // hash set
 
+// flash attention sources after q, k, v, mask, sinks (src[4]) and kv_rows (src[5])
+#define GGML_FA_SRC_CELLS 8 // ggml_flash_attn_ext_set_cells (6 and 7 are the bias and its indices)
+
 #define GGML_HASHSET_FULL ((size_t)-1)
 #define GGML_HASHSET_ALREADY_EXISTS ((size_t)-2)
 
