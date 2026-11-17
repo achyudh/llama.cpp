@@ -423,7 +423,7 @@ static __global__ void fs_attend(
     }
 }
 
-// fs_attend with two staged chunks per step (GGML_CUDA_FS_PAIR=1, decode rows only): the K of 2*FS_ROWS rows is staged
+// fs_attend with two staged chunks per step (decode rows only; GGML_CUDA_FS_PAIR=0 turns it off): the K of 2*FS_ROWS rows is staged
 // and scored at once, the second chunk in lanes FS_ROWS.. (idle in fs_attend), and Q comes from global memory at a
 // wave-uniform address instead of LDS. Every row's dot product, each chunk's online-softmax step and P V, and the order
 // of the chunks are those of fs_attend, so the output is bit-identical.
@@ -930,7 +930,7 @@ static void fs_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const 
     }
     static const bool pair = [] {
         const char * env = getenv("GGML_CUDA_FS_PAIR");
-        return env && atoi(env) != 0;
+        return !env || atoi(env) != 0;
     }();
     if (pair && Q->ne[1] <= FS_MAX_Q) {
         fs_attend_pair<D, G, type_K, type_V><<<grid, G*WARP_SIZE, 0, ctx.stream()>>>(
