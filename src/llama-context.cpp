@@ -1843,7 +1843,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = get_gf_res_prev(ubatch.n_tokens);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2986,8 +2986,10 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+// a batch of several tokens with outputs (an MTP draft step that also decodes the rows its last verify kept) gets an
+// arena of its own, so that the single-token steps after it rebuild their graph at the same addresses
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
+    return gf_res_prev[n_outputs == 0 ? 0 : (n_tokens > 1 ? 2 : 1)].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -4376,7 +4378,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch.n_tokens);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 

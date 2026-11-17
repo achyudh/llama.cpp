@@ -367,7 +367,9 @@ struct server_slot {
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        std::vector<uint8_t> data_spec;
+        common_speculative_get_state(spec, id, data_spec);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, std::move(data_spec));
         if (cur == nullptr) {
             return false;
         }
@@ -386,7 +388,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, spec);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -2994,8 +2996,12 @@ private:
                 return n_read;
             }
         }
-        if (!data_spec.empty()) {
+        try {
             common_speculative_set_state(spec.get(), slot.id, data_spec);
+        } catch (const std::invalid_argument & err) {
+            SLT_WRN(slot, "invalid speculative state in '%s': %s; clearing prompt\n", filepath.c_str(), err.what());
+            slot.prompt_clear();
+            return n_read;
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
@@ -3327,6 +3333,11 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    std::vector<uint8_t> data_spec;
+                    if (nread_dft == 0 && common_speculative_get_state(spec.get(), slot->id, data_spec)) {
+                        SLT_WRN(*slot, "%s", "slot file has no usable speculative state; clearing prompt\n");
+                        slot->prompt_clear();
+                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -4267,9 +4278,14 @@ private:
                                         reuse = {};
                                     } else {
                                         // restore the draft's speculative state
-                                        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        try {
+                                            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
-                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                            SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
+                                        } catch (const std::invalid_argument & err) {
+                                            SLT_WRN(slot, "invalid checkpoint speculative state: %s; reprocessing prompt\n", err.what());
+                                            reuse = {};
+                                        }
                                     }
                                 }
 
