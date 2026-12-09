@@ -49,6 +49,11 @@ GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
 GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 
+// called with a backing buffer before a reserve replaces it, so that its owner can drop what points into it
+// not called when the allocator is freed
+typedef void (*ggml_gallocr_buffer_realloc_callback)(ggml_backend_buffer_t buffer, void * user_data);
+GGML_API void ggml_gallocr_set_buffer_realloc_callback(ggml_gallocr_t galloc, ggml_gallocr_buffer_realloc_callback callback, void * user_data);
+
 // pre-allocate buffers from a measure graph - does not allocate or modify the graph
 // call with a worst-case graph to avoid buffer reallocations
 // not strictly required for single buffer usage: ggml_gallocr_alloc_graph will reallocate the buffers automatically if needed
@@ -72,6 +77,10 @@ GGML_API bool ggml_gallocr_reserve_n(
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+// bytes of the buffer used by the last planned graph (its high-water mark), at most the buffer size
+GGML_API size_t ggml_gallocr_get_planned_size(ggml_gallocr_t galloc, int buffer_id);
+// the backend buffer behind buffer_id if it is a single chunk, else NULL; valid until the next reallocation
+GGML_API ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context

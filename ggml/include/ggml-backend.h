@@ -370,6 +370,10 @@ extern "C" {
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+    // the bytes of the compute buffer of backend that the last allocated graph uses, and the buffer itself (NULL if it
+    // has several chunks), valid until the next reallocation
+    GGML_API size_t                     ggml_backend_sched_get_planned_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+    GGML_API ggml_backend_buffer_t      ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
@@ -396,6 +400,9 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // Set a callback to be called with each compute buffer before it is replaced (see ggml_gallocr_set_buffer_realloc_callback)
+    GGML_API void                 ggml_backend_sched_set_buffer_realloc_callback(ggml_backend_sched_t sched, ggml_gallocr_buffer_realloc_callback callback, void * user_data);
 
     //
     // Meta backend
