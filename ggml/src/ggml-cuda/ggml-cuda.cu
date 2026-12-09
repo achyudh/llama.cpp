@@ -173,6 +173,9 @@ static bool ggml_cuda_pinned_memory_disabled() {
 static bool ggml_cuda_register_host_enabled() {
 #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int def = 1;
+#elif defined(GGML_USE_HIP) && defined(__linux__)
+    // only the MoE cache pins its mmap'd host experts: pinned uploads are +18 % decode for Qwen4-35B-A3B Q8_0 on an RX 9070 XT
+    const int def = 1;
 #else
     // pinning the mmap'd model hung or slowed some Linux systems (#6149), and the open kernel modules cannot pin read-only memory
     const int def = 0;
