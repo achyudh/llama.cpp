@@ -79,6 +79,16 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // lending: [offset, offset + size) of a compute buffer of lend_backend() that only large graphs use holds a group of
+    // layers (returns the bytes used, 0 if nothing was lent); claim_lent before each graph with the bytes it plans to use;
+    // retire_lent before the buffer is freed (nullptr: any). take_graphs_stale: the cached tensors of some layers changed
+    ggml_backend_t lend_backend() const;
+    size_t lend(ggml_backend_buffer_t buffer, size_t offset, size_t size);
+    bool   lent_overlaps(size_t planned) const;
+    void   claim_lent(ggml_backend_buffer_t buffer, size_t planned);
+    void   retire_lent(ggml_backend_buffer_t buffer);
+    bool   take_graphs_stale();
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

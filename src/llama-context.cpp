@@ -774,11 +774,21 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    // freeing the scheduler frees its compute buffers without the buffer callback
+    if (moe_cache) {
+        moe_cache->retire_lent(nullptr);
+    }
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_buffer_realloc_callback(sched.get(), [](ggml_backend_buffer_t buffer, void * user_data) {
+        auto * ctx = static_cast<llama_context *>(user_data);
+        if (ctx->moe_cache) {
+            ctx->moe_cache->retire_lent(buffer);
+        }
+    }, this);
 
     sched_params_cur = params;
 }
@@ -944,10 +954,49 @@ void llama_context::sched_reserve() {
                 val(n_input_tensors_pp, n_input_tensors_tg).c_str());
     }
 
+    if (moe_cache && !model.no_alloc()) {
+        moe_cache_lend(mctx.get());
+    }
+
     const int64_t t_end_us = ggml_time_us();
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+}
+
+// the compute buffer of the MoE cache's device above what the small-batch graphs (the cache's slot path, up to 32 tokens
+// with an output for each) use, plus a margin, holds a group of cached layers; LLAMA_MOE_CACHE_LEND=0 turns it off
+void llama_context::moe_cache_lend(const llama_memory_context_i * mctx) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_LEND");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    ggml_backend_t backend = moe_cache->lend_backend();
+    if (!enabled || backend == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_sched_get_buffer(sched.get(), backend);
+    const auto it = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend);
+    if (buffer == nullptr || it == backend_ptrs.end()) {
+        return;
+    }
+    const uint32_t n_small = std::min<uint32_t>(32, cparams.n_ubatch);
+    std::vector<size_t> sizes(backend_ptrs.size(), 0);
+    if (graph_reserve(n_small, 1, n_small, mctx, true, sizes.data()) == nullptr) {
+        return;
+    }
+    const size_t small  = sizes[it - backend_ptrs.begin()];
+    const size_t offset = GGML_PAD(small + std::max<size_t>(small/4, 64u*1024*1024), 256);
+    const size_t size   = ggml_backend_buffer_get_size(buffer);
+    if (size > offset + 128u*1024*1024) {
+        moe_cache->lend(buffer, offset, size - offset);
+    }
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_planned.clear();
+    moe_cache->take_graphs_stale();
 }
 
 void llama_context::synchronize() {
@@ -1843,6 +1892,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // the MoE cache gave lent layers back: graphs that read their old banks are rebuilt
+    if (moe_cache && moe_cache->take_graphs_stale()) {
+        for (auto & r : gf_res_prev) {
+            r->reset();
+        }
+        gf_res_prev_active = nullptr;
+        gf_planned.clear();
+    }
+
     auto * res = get_gf_res_prev(ubatch.n_tokens);
     auto * gf  = res->get_gf();
 
@@ -1873,13 +1931,62 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // the allocator keeps the offsets of the last planned graph when this one has as many nodes and fits them, which
+        // for a small batch after a large one reaches the lent banks: a graph that reads the MoE cache is planned on its own
+        if (moe_cache && ubatch.n_tokens <= 32 && moe_cache->lend_backend() &&
+                moe_cache->lent_overlaps(ggml_backend_sched_get_planned_size(sched.get(), moe_cache->lend_backend()))) {
+            if (!ggml_backend_sched_reserve(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to plan the graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+            if (moe_cache->lent_overlaps(ggml_backend_sched_get_planned_size(sched.get(), moe_cache->lend_backend()))) {
+                LLAMA_LOG_WARN("%s: a %u-token graph uses %.2f MiB of the compute buffer, which reaches the lent part; lending stops\n",
+                    __func__, ubatch.n_tokens, ggml_backend_sched_get_planned_size(sched.get(), moe_cache->lend_backend())/1024.0/1024.0);
+                moe_cache->retire_lent(nullptr);
+                moe_cache->take_graphs_stale();
+            }
+            // splitting changes the nodes of the graph, so the planned graph is built again for the allocation
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            gf = model.build_graph(gparams);
+            if (!gf) {
+                LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
+        // the allocation replaced the compute buffer that held lent layers, and this graph reads their old banks
+        if (moe_cache && moe_cache->take_graphs_stale()) {
+            res->reset();
+            ggml_backend_sched_reset(sched.get());
+            gf = model.build_graph(gparams);
+            if (!gf || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                LLAMA_LOG_ERROR("%s: failed to rebuild the graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
+        }
+
+        if (moe_cache && moe_cache->lend_backend()) {
+            gf_planned[res] = ggml_backend_sched_get_planned_size(sched.get(), moe_cache->lend_backend());
+        }
+
         gf_res_prev_active = res;
+    }
+
+    // a graph that reaches the lent part of the compute buffer empties the MoE cache's lent layers first
+    if (moe_cache && moe_cache->lend_backend()) {
+        const auto it = gf_planned.find(res);
+        moe_cache->claim_lent(ggml_backend_sched_get_buffer(sched.get(), moe_cache->lend_backend()),
+            it != gf_planned.end() ? it->second : SIZE_MAX);
     }
 
     // set the input data for the input tensors

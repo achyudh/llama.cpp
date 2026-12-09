@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -57,6 +58,7 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+    void moe_cache_lend(const llama_memory_context_i * mctx);
 
     void synchronize();
 
@@ -459,6 +461,7 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 3> gf_res_prev; // no outputs, one token with outputs, several tokens with outputs
+    std::unordered_map<const llm_graph_result *, size_t> gf_planned; // bytes of the MoE cache device's compute buffer each graph uses
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;

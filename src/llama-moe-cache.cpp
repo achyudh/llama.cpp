@@ -986,6 +986,16 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
+    // lent group: a group of layers taken from the device's main group, with banks in the part of a compute buffer that
+    // only large graphs use (see lend); a large graph that reaches it empties the group, and the misses refill it
+    int32_t ig_lent = -1;
+    ggml_context_ptr ctx_lent;                         // its banks and views
+    ggml_backend_buffer_t buf_lent = nullptr;
+    size_t lent_offset = 0;
+    bool   lent_zero_stale = false;                    // the zero slots were overwritten by a large graph
+    bool   graphs_stale    = false;                    // the bindings changed: graphs that read the banks are rebuilt
+    std::unordered_map<const ggml_tensor *, binding> bindings_main; // the main group's bindings of the lent layers
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -1564,6 +1574,14 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
+        // a large graph overwrote the lent banks: their zero slots are zeroed again (the backend has synchronized)
+        if (l.ig == ig_lent && lent_zero_stale) {
+            for (ggml_tensor * bank : g.banks) {
+                ggml_backend_tensor_memset(bank, 0, (size_t) g.n_slots*bank->nb[2], (size_t) n_zero*bank->nb[2]);
+            }
+            lent_zero_stale = false;
+        }
+
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
@@ -1635,6 +1653,187 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the device of the main group, if the cache has a single one (and maybe its lent group)
+    ggml_backend_t lend_backend() const {
+        const size_t n_main = groups.size() - (ig_lent >= 0 ? 1 : 0);
+        return !groups.empty() && n_main == 1 && groups[0].n_slots > 0 ? devices[groups[0].id].backend : nullptr;
+    }
+
+    // [offset, offset + size) of buffer, which only large graphs use, holds the banks of a lent group of layers that get
+    // the main group's share of slots per layer; returns the bytes used, 0 if nothing was lent
+    size_t lend(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+        if (ig_lent >= 0 || buffer == nullptr || groups.size() != 1 || groups[0].n_slots == 0 || groups[0].n_scalar > 0 ||
+                groups[0].layers.size() < 2) {
+            return 0;
+        }
+        group & main = groups[0];
+        for (const auto & sb : main.scale_banks) {
+            for (const ggml_tensor * t : sb) {
+                if (t != nullptr) {
+                    return 0; // per-row scales are not lent
+                }
+            }
+        }
+        const device & d = devices[main.id];
+        if (ggml_backend_buffer_get_type(buffer) != d.buft) {
+            return 0;
+        }
+        const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
+        auto banks_size = [&](int32_t n_slots) {
+            size_t res = 0;
+            for (const ggml_tensor * t : main.ref) {
+                res += GGML_PAD(t->nb[2]*(n_slots + n_zero + 1), alignment);
+            }
+            return res;
+        };
+        size_t slot_bytes = 0;
+        for (const ggml_tensor * t : main.ref) {
+            slot_bytes += t->nb[2];
+        }
+        int32_t n_slots = (int32_t) (size/slot_bytes) - n_zero - 1;
+        while (n_slots > 0 && banks_size(n_slots) + alignment > size) {
+            n_slots--;
+        }
+        const int32_t n_layer = (int32_t) main.layers.size();
+        // K/n_layer = n_slots/(n_slots + main slots): the lent layers get the per-layer share of the others
+        const int32_t k = std::clamp((int32_t) std::lround((double) n_layer*n_slots/(n_slots + main.n_slots)), 1, n_layer - 1);
+        if (n_slots < n_expert_used*k) {
+            return 0;
+        }
+
+        // the lent layers are spread over the depth
+        std::vector<int32_t> lent;
+        for (int32_t j = 0; j < k; ++j) {
+            lent.push_back(main.layers[(2*j + 1)*n_layer/(2*k)]);
+        }
+
+        // nothing may be cached for them in the main group: lending happens before the first graph, but be exact
+        for (int32_t s = 0; s < main.n_slots; ++s) {
+            const int32_t key = main.lru.key_of[s];
+            if (key >= 0 && std::find(lent.begin(), lent.end(), main.lru.key_layer(key)) != lent.end()) {
+                return 0;
+            }
+        }
+
+        const ggml_init_params params = {
+            /*.mem_size   =*/ (main.ref.size()*(1 + lent.size()))*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_lent.reset(ggml_init(params));
+        if (!ctx_lent) {
+            return 0;
+        }
+
+        group g;
+        g.id         = main.id;
+        g.ref        = main.ref;
+        g.layers     = lent;
+        g.scale_rows = main.scale_rows;
+        g.scale_banks.assign(main.ref.size(), llama_moe_cache_scales{});
+        g.n_slots    = n_slots;
+        g.lru.init(layers.size(), main.ref[0]->ne[2], n_slots);
+
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buffer);
+        size_t at = GGML_PAD(offset, alignment);
+        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+            const ggml_tensor * t = g.ref[ip];
+            ggml_tensor * bank = ggml_new_tensor_3d(ctx_lent.get(), t->type, t->ne[0], t->ne[1], n_slots + n_zero + 1);
+            ggml_format_name(bank, "moe_cache.lent.%s", t->name);
+            if (ggml_backend_tensor_alloc(buffer, bank, base + at) != GGML_STATUS_SUCCESS) {
+                ctx_lent.reset();
+                return 0;
+            }
+            at += GGML_PAD(ggml_nbytes(bank), alignment);
+            g.banks.push_back(bank);
+        }
+
+        main.layers.erase(std::remove_if(main.layers.begin(), main.layers.end(),
+            [&](int32_t il) { return std::find(lent.begin(), lent.end(), il) != lent.end(); }), main.layers.end());
+        ig_lent = (int32_t) groups.size();
+        for (int32_t il : lent) {
+            layer & l = layers[il];
+            main.lru.slot_map[il] = nullptr;
+            g.lru.slot_map[il] = (int32_t *) l.slot_map->data;
+            l.ig = ig_lent;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                binding & b = bindings.at(l.experts[ip]);
+                bindings_main[l.experts[ip]] = b;
+                ggml_tensor * bank   = g.banks[ip];
+                ggml_tensor * cached = ggml_view_3d(ctx_lent.get(), bank, bank->ne[0], bank->ne[1], n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                ggml_format_name(cached, "moe_cache.lent.%s", l.experts[ip]->name);
+                ggml_backend_view_init(cached);
+                b.cached = cached;
+            }
+        }
+        groups.push_back(std::move(g));
+        buf_lent    = buffer;
+        lent_offset = offset;
+        reset_lent(); // empty slot maps and zero slots
+
+        LLAMA_LOG_INFO("%s: lent %.2f MiB of the %s compute buffer to the MoE cache: %d layers, %d slots\n", __func__,
+            (at - GGML_PAD(offset, alignment))/1024.0/1024.0, ggml_backend_buft_name(d.buft), k, n_slots);
+        return at - GGML_PAD(offset, alignment);
+    }
+
+    // the lent group holds no experts, and its zero slots are zeroed at its next lookup
+    void reset_lent() {
+        group & g = groups[ig_lent];
+        g.lru.init(layers.size(), g.ref[0]->ne[2], g.n_slots);
+        for (int32_t il : g.layers) {
+            layer & l = layers[il];
+            int32_t * slots = (int32_t *) l.slot_map->data;
+            std::fill(slots, slots + l.slot_map->ne[1], g.lru.empty);
+            g.lru.slot_map[il] = slots;
+            if (l.cpu_map != nullptr) {
+                int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+                for (int32_t e : l.cpu_experts) {
+                    cpu_map[e] = -1;
+                }
+                l.cpu_experts.clear();
+            }
+        }
+        lent_zero_stale = n_zero > 0;
+    }
+
+    bool lent_overlaps(size_t planned) const {
+        return ig_lent >= 0 && planned > lent_offset;
+    }
+
+    // before a graph that uses planned bytes of the compute buffer runs: a graph that reaches the lent banks empties them
+    void claim_lent(ggml_backend_buffer_t buffer, size_t planned) {
+        if (ig_lent >= 0 && buffer == buf_lent && planned > lent_offset) {
+            reset_lent();
+        }
+    }
+
+    // the compute buffer is about to be freed (nullptr: whichever it is): the lent layers go back to the main group
+    void retire_lent(ggml_backend_buffer_t buffer) {
+        if (ig_lent < 0 || (buffer != nullptr && buffer != buf_lent)) {
+            return;
+        }
+        ggml_backend_synchronize(devices[groups[ig_lent].id].backend);
+        group & main = groups[0];
+        for (int32_t il : groups[ig_lent].layers) {
+            layer & l = layers[il];
+            int32_t * slots = (int32_t *) l.slot_map->data;
+            std::fill(slots, slots + l.slot_map->ne[1], main.lru.empty);
+            main.lru.slot_map[il] = slots;
+            l.ig = 0;
+            main.layers.push_back(il);
+            for (const ggml_tensor * w : l.experts) {
+                bindings.at(w) = bindings_main.at(w);
+            }
+        }
+        std::sort(main.layers.begin(), main.layers.end());
+        groups.pop_back();
+        bindings_main.clear();
+        ig_lent      = -1;
+        buf_lent     = nullptr;
+        graphs_stale = true;
+        // the views stay valid objects for graphs that are rebuilt before use; ctx_lent is replaced by the next lend
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -1654,6 +1853,38 @@ struct llama_moe_cache::impl {
         }
     }
 };
+
+ggml_backend_t llama_moe_cache::lend_backend() const {
+    return pimpl ? pimpl->lend_backend() : nullptr;
+}
+
+size_t llama_moe_cache::lend(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+    return pimpl ? pimpl->lend(buffer, offset, size) : 0;
+}
+
+bool llama_moe_cache::lent_overlaps(size_t planned) const {
+    return pimpl && pimpl->lent_overlaps(planned);
+}
+
+void llama_moe_cache::claim_lent(ggml_backend_buffer_t buffer, size_t planned) {
+    if (pimpl) {
+        pimpl->claim_lent(buffer, planned);
+    }
+}
+
+void llama_moe_cache::retire_lent(ggml_backend_buffer_t buffer) {
+    if (pimpl) {
+        pimpl->retire_lent(buffer);
+    }
+}
+
+bool llama_moe_cache::take_graphs_stale() {
+    if (!pimpl || !pimpl->graphs_stale) {
+        return false;
+    }
+    pimpl->graphs_stale = false;
+    return true;
+}
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
