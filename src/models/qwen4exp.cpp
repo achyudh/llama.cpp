@@ -639,8 +639,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    // the draft's hidden input normalized per hc stream, as the mixers normalize theirs; LLAMA_MTP_HNORM_GROUPED=0 takes
+    // one RMS over the whole hc*n_embd row, as the reference MTP does. Only draft acceptance depends on it: per stream
+    // drafts better with Qwen3.8-Flash-Next (3.63 vs 3.32 tokens per verify) and Qwen4-35B-A3B (+1.9 % decode)
+    static const bool hnorm_grouped = [] {
+        const char * value = getenv("LLAMA_MTP_HNORM_GROUPED");
+        return !value || atoi(value) != 0;
+    }();
+    ggml_tensor * h_norm;
+    if (hnorm_grouped) {
+        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc),
+                nullptr, LLM_NORM_RMS, il);
+    } else {
+        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    }
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
