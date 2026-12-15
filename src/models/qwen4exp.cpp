@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-env-settings.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -291,9 +292,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // two HC modules per layer: before the token mixer, before the MoE
         // the Flash-Next HC down and up projections (10240 <-> 320) load as Q8_0, half their weight traffic, run by the
-        // RDNA4 HC mat-vec kernels; LLAMA_HC_Q8=0 keeps them F16
-        static const bool hc_q8_env = !getenv("LLAMA_HC_Q8") || atoi(getenv("LLAMA_HC_Q8")) != 0;
-        const int hc_q8 = hc_q8_env && hc_dim == 10240 && hc_lr == 320 ? llama_model_loader::TENSOR_Q8_0_ON_LOAD : 0;
+        // RDNA4 HC mat-vec kernels (llama_env_settings::hc_q8)
+        const int hc_q8 = llama_get_env_settings().hc_q8 && hc_dim == 10240 && hc_lr == 320 ? llama_model_loader::TENSOR_Q8_0_ON_LOAD : 0;
         layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", il), { n_embd, hc }, flags | TENSOR_ALLOW_RESHAPE);
         layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", il), { hc_lr, hc_dim }, flags | hc_q8);
         create_merged(LLM_TENSOR_HC_ATTN_DOWN_INJECT, LLM_TENSOR_HC_ATTN_DOWN, LLM_TENSOR_HC_ATTN_INJECT, hc_dim, hc_lr, hc,

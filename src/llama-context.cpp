@@ -12,6 +12,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-exl3-runtime.h"
+#include "llama-env-settings.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -2261,11 +2262,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 bool llama_context::ngram_lookahead_enabled() const {
-    static const bool enabled = [] {
-        const char * env = getenv("LLAMA_NGRAM_OVERLAP");
-        return !env || atoi(env) != 0;
-    }();
-    return enabled && model.exl3_ngram_bits && model.per_layer_tok_embd && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    return llama_get_env_settings().ngram_overlap && model.exl3_ngram_bits && model.per_layer_tok_embd && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
 }
 
 uint32_t llama_context::ngram_hint_history() const {
@@ -2292,10 +2289,7 @@ void llama_context::set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const lla
 
 void llama_context::ngram_lookahead_launch(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
         const llama_token * prev, uint32_t n_prev) {
-    static const size_t n_threads = [] {
-        const char * env = getenv("LLAMA_NGRAM_OVERLAP_THREADS");
-        return env ? (size_t) std::max(1, atoi(env)) : (size_t) 4;
-    }();
+    const size_t n_threads = (size_t) llama_get_env_settings().ngram_overlap_threads;
     try {
         // each token's predecessors, oldest first, as the n-gram input reads them from the KV cells
         std::vector<llama_token> history(size_t(n_tokens)*n_prev);
@@ -2309,7 +2303,7 @@ void llama_context::ngram_lookahead_launch(llama_seq_id seq_id, llama_pos pos, c
         ahead->ids.resize(size_t(n_tokens)*model.hparams.ple_n_heads);
         model.get_ngram_indices(tokens, history.data(), n_tokens, ahead->ids.data());
         const auto * weights = &model;
-        ahead->rows = std::async(std::launch::async, [weights, ids = ahead->ids] {
+        ahead->rows = std::async(std::launch::async, [weights, n_threads, ids = ahead->ids] {
             auto rows = std::make_shared<std::vector<ggml_fp16_t>>(ids.size()*weights->hparams.ple_head_dim);
             weights->get_ngram_rows(ids.data(), ids.size(), rows->data(), rows->size(), n_threads);
             return std::shared_ptr<const std::vector<ggml_fp16_t>>(std::move(rows));

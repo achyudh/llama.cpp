@@ -1,5 +1,6 @@
 #include "llama-moe-cache-exl3.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-env-settings.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -192,7 +193,7 @@ private:
     std::vector<std::array<ggml_tensor *, 3>> source_views;
 
     size_t decode_peak = 0; // the largest compute buffer use of a resolving graph
-    bool   lending = true;  // LLAMA_MOE_CACHE_LEND=0: the cache keeps experts in its own buffer only
+    bool   lending = true;  // the cache also keeps experts in lent storage (llama_env_settings::moe_cache_lend)
 
     // the attention KV rows lent to the cache (attach_kv): rows from kv_bound on are free, the slots below are given back
     llama_kv_cache *           kv_cache = nullptr;
@@ -380,9 +381,7 @@ llama_moe_cache_exl3_impl::llama_moe_cache_exl3_impl(const llama_model & model, 
     }
     resolve_of.assign(model.layers.size(), nullptr);
 
-    if (const char * env = std::getenv("LLAMA_MOE_CACHE_LEND")) {
-        lending = std::strcmp(env, "0") != 0;
-    }
+    lending = llama_get_env_settings().moe_cache_lend;
     for (auto & g : groups) {
         g->kv.cap = 0; // until attach_kv plans the slots
     }
@@ -971,7 +970,7 @@ void llama_moe_cache_exl3_impl::attach_kv(llama_kv_cache & kv) {
     if (!lending || kv_cache) {
         return;
     }
-    if (const char * env = std::getenv("LLAMA_MOE_CACHE_KV_LEND"); env && std::strcmp(env, "0") == 0) {
+    if (!llama_get_env_settings().moe_cache_kv_lend) {
         return;
     }
     kv_tensors = kv.lending_storage();
@@ -1070,7 +1069,7 @@ llama_moe_cache_exl3_ptr llama_moe_cache_exl3_create(
         const std::vector<ggml_backend_t> & backends,
         const std::vector<ggml_backend_buffer_type_t> & bufts,
         size_t size) {
-    if (const char * env = std::getenv("LLAMA_MOE_CACHE_EXL3"); env && std::strcmp(env, "0") == 0) {
+    if (!llama_get_env_settings().moe_cache_exl3) {
         LLAMA_LOG_INFO("%s: disabled by LLAMA_MOE_CACHE_EXL3=0\n", __func__);
         return nullptr;
     }

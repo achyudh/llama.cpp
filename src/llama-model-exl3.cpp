@@ -1,6 +1,7 @@
 #include "llama-model.h"
 
 #include "llama-impl.h"
+#include "llama-env-settings.h"
 #include "llama-model-loader.h"
 
 #include "ggml-cpp.h"
@@ -99,16 +100,9 @@ bool llama_model_base::create_tensor_exl3(llama_model_loader & ml, const LLM_TN_
         }
     }
 
-    // dense banks and, with LLAMA_EXL3_MTP_DEVICE=1, the MTP experts run on the device; trunk experts stay in host
-    // memory and are copied in when used
-    static const bool mtp_device = [] {
-        const char * value = getenv("LLAMA_EXL3_MTP_DEVICE");
-        if (value && strcmp(value, "0") && strcmp(value, "1")) {
-            throw std::invalid_argument("LLAMA_EXL3_MTP_DEVICE must be 0 or 1");
-        }
-        return value && !strcmp(value, "1");
-    }();
-    const bool mtp_experts = mtp_device && e > 1 && !(flags & TENSOR_SKIP) &&
+    // dense banks and, with llama_env_settings::exl3_mtp_device, the MTP experts run on the device; trunk experts stay
+    // in host memory and are copied in when used
+    const bool mtp_experts = llama_get_env_settings().exl3_mtp_device && e > 1 && !(flags & TENSOR_SKIP) &&
         tn.bid >= (int32_t) hparams.n_layer() && tn.bid < (int32_t) hparams.n_layer_all;
     buft_list_t device_list;
     if (e == 1 || mtp_experts) {

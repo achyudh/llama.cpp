@@ -2,6 +2,7 @@
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "common-math.cuh"
+#include "env-settings.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
@@ -903,12 +904,11 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA4(info.cc)) {
-        // the chunked RDNA4 kernel reads F32 q, k and v; GGML_CUDA_GDN_MMA=0 keeps the scalar recurrence
+        // the chunked RDNA4 kernel reads F32 q, k and v
         if (!std::is_same_v<T, float>) {
             return gdn_path::ar;
         }
-        static const bool enabled = getenv("GGML_CUDA_GDN_MMA") == nullptr || atoi(getenv("GGML_CUDA_GDN_MMA")) != 0;
-        return enabled ? gdn_path::rdna4_chunk : gdn_path::ar;
+        return ggml_cuda_get_env_settings().gdn_mma ? gdn_path::rdna4_chunk : gdn_path::ar;
     }
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (a.n_tokens < 2048) {

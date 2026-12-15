@@ -1,4 +1,5 @@
 #include "fattn-sparse.cuh"
+#include "env-settings.cuh"
 #include "fattn-common.cuh"
 
 // Two kernels and the stock split combine:
@@ -13,7 +14,7 @@
 //      and takes fs_attend_heads when G is a multiple of FS_HPW (the waves split the heads, not the rows; see there).
 //   3. fs_combine merges the splits (skipped with one split).
 
-#define FS_MAX_Q  8   // query rows per sequence of a decode step; more rows are a prefill (see FS_PREFILL_MIN_KV)
+#define FS_MAX_Q  8   // query rows per sequence of a decode step; more rows are a prefill (see fs_prefill_min_kv)
 
 static __device__ __forceinline__ uint32_t fs_ballot(const bool p) {
 #ifdef GGML_USE_HIP
@@ -861,16 +862,9 @@ static bool fs_types_ok(const ggml_type tk, const ggml_type tv) {
            (tk == GGML_TYPE_Q8_0 && tv == GGML_TYPE_Q4_0);
 }
 
-// A prefill (more than FS_MAX_Q rows) takes the sparse kernel from this K/V length on: dense attention costs about
-// n_kv per query, the sparse kernel about n_kv_max. GGML_CUDA_FATTN_SPARSE_MIN_KV overrides it.
-#define FS_PREFILL_MIN_KV 12288
-
+// A prefill (more than FS_MAX_Q rows) takes the sparse kernel from a K/V length on (env-settings.cuh)
 static int64_t fs_prefill_min_kv() {
-    static const int64_t min_kv = [] {
-        const char * env = getenv("GGML_CUDA_FATTN_SPARSE_MIN_KV");
-        return env ? (int64_t) atoll(env) : (int64_t) FS_PREFILL_MIN_KV;
-    }();
-    return min_kv;
+    return ggml_cuda_get_env_settings().fattn_sparse_min_kv;
 }
 
 bool ggml_cuda_fattn_sparse_supported(int device, const ggml_tensor * dst) {
@@ -884,13 +878,8 @@ bool ggml_cuda_fattn_sparse_supported(int device, const ggml_tensor * dst) {
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * cells = dst->src[GGML_FA_SRC_CELLS];
 
-    // GGML_CUDA_FATTN_SPARSE=0 selects dense attention for comparison.
-    static const bool enabled = [] {
-        const char * env = getenv("GGML_CUDA_FATTN_SPARSE");
-        return env == nullptr || atoi(env) != 0;
-    }();
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!enabled || !GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[device].warp_size != 32) {
+    if (!ggml_cuda_get_env_settings().fattn_sparse || !GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[device].warp_size != 32) {
         return false;
     }
     if (ggml_get_op_params_i32(dst, 4) <= 0 || !(mask || cells) || dst->src[4] || dst->src[5]) {

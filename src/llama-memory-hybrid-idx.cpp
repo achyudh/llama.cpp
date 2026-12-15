@@ -2,6 +2,7 @@
 
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-env-settings.h"
 #include "llama-io.h"
 #include "llama-model.h"
 
@@ -72,7 +73,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_", false,
-            compact_pool && (!std::getenv("LLAMA_INDEXER_HOST_RAW") || std::atoi(std::getenv("LLAMA_INDEXER_HOST_RAW")) != 0));
+            compact_pool && llama_get_env_settings().indexer_host_raw);
     }()),
     mem_pool(!compact_pool ? nullptr : new llama_kv_cache(
         model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, false,

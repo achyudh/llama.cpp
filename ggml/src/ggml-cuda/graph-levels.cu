@@ -1,4 +1,5 @@
 #include "graph-levels.cuh"
+#include "env-settings.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -22,8 +23,7 @@ void ggml_cuda_graph_levels::release() {
 #if defined(GGML_USE_HIP)
 
 static bool ggml_cuda_graph_levels_requested() {
-    const char * value = getenv("GGML_HIP_GRAPH_LEVELS");
-    return !value || atoi(value) != 0;
+    return ggml_cuda_get_env_settings().graph_levels;
 }
 
 void ggml_cuda_graph_levels_setenv() {

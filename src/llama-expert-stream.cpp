@@ -1,6 +1,7 @@
 #include "llama-expert-stream.h"
 
 #include "llama-impl.h"
+#include "llama-env-settings.h"
 #include "llama-model.h"
 #include "llama-moe-cache-exl3.h"
 
@@ -23,10 +24,7 @@ llama_expert_stream::llama_expert_stream(const llama_model & model, ggml_backend
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
     const size_t align = ggml_backend_buft_get_alignment(buft);
     const size_t n_layer = model.layers.size();
-    if (const char * value = std::getenv("LLAMA_EXPERT_STREAM_REUSE")) {
-        if (std::strcmp(value, "0") && std::strcmp(value, "1")) { throw std::invalid_argument("LLAMA_EXPERT_STREAM_REUSE must be 0 or 1"); }
-        reuse_requested = std::strcmp(value, "1") == 0;
-    }
+    reuse_requested = llama_get_env_settings().expert_stream_reuse;
     if (reuse_requested) {
         auto * reg = ggml_backend_dev_backend_reg(dev);
         stream_upload = (ggml_exl3_stream_upload_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_exl3_stream_upload");
@@ -423,16 +421,9 @@ void llama_expert_stream::run() {
 }
 
 llama_expert_stream_ptr llama_expert_stream_create(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
-    int64_t min_tokens = 512;
-    if (const char * value = std::getenv("LLAMA_EXPERT_STREAM")) {
-        char * end = nullptr;
-        min_tokens = std::strtoll(value, &end, 10);
-        if (end == value || *end || min_tokens < 0) {
-            throw std::invalid_argument("LLAMA_EXPERT_STREAM must be a row count, 0 to turn streaming off");
-        }
-        if (min_tokens == 0) {
-            return nullptr;
-        }
+    const int64_t min_tokens = llama_get_env_settings().expert_stream;
+    if (min_tokens == 0) {
+        return nullptr;
     }
     ggml_backend_t backend = nullptr;
     for (ggml_backend_t b : backends) {

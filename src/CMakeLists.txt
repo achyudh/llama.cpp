@@ -33,6 +33,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache-exl3.cpp
     llama-expert-stream.cpp
     llama-exl3-runtime.cpp
+    llama-env-settings.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "env-settings.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2410,11 +2411,7 @@ static int ggml_cuda_try_fuse_hc_post_rms_norm(ggml_backend_cuda_context * cuda_
 // of its output, which moe_hc then reads as such; half the bytes written and read. Called before the projection runs,
 // with the checks moe_hc's fusion makes at its first node.
 static bool ggml_cuda_exl3_f16_experts_enabled() {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_CUDA_EXL3_F16_EXPERTS");
-        return value && strcmp(value, "1") == 0;
-    }();
-    return enabled;
+    return ggml_cuda_get_env_settings().exl3_f16_experts;
 }
 
 static void ggml_cuda_mark_exl3_f16_experts(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {

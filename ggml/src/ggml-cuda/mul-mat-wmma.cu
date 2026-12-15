@@ -1,10 +1,10 @@
 #include "mul-mat-wmma.cuh"
 #include "gemm-wmma.cuh"
+#include "env-settings.cuh"
 
 bool ggml_cuda_should_use_mul_mat_wmma(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
 #ifdef GGML_USE_HIP
-    static const bool disabled = getenv("GGML_CUDA_DISABLE_MUL_MAT_WMMA") != nullptr;
-    if (disabled || !GGML_CUDA_CC_IS_RDNA4(cc) || cc >= GGML_CUDA_CC_OFFSET_AMD + 0x1300 || src0->type != GGML_TYPE_F16 ||
+    if (!ggml_cuda_get_env_settings().mul_mat_wmma || !GGML_CUDA_CC_IS_RDNA4(cc) || cc >= GGML_CUDA_CC_OFFSET_AMD + 0x1300 || src0->type != GGML_TYPE_F16 ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
