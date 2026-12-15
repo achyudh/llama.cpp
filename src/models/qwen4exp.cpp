@@ -761,21 +761,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
 
     // the draft's hidden input normalized per hc stream, as the mixers normalize theirs, for both heads (eh_proj and the
-    // fc_embedding/fc_hidden head of EXL3 Qwen3.8-Flash-Next); LLAMA_MTP_HNORM_GROUPED=0 takes one RMS over the whole
-    // hc*n_embd row, as the reference MTP does. Only draft acceptance depends on it: per stream drafts better with
-    // Qwen3.8-Flash-Next (3.63 vs 3.32 tokens per verify) and Qwen4-35B-A3B (3.84 vs 3.75 Q8_0, 3.83 vs 3.62 IQ4_XS GGUF)
-    static const bool hnorm_grouped = [] {
-        const char * value = getenv("LLAMA_MTP_HNORM_GROUPED");
-        return !value || atoi(value) != 0;
-    }();
-    ggml_tensor * h_norm;
-    if (hnorm_grouped) {
-        h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc),
-                nullptr, LLM_NORM_RMS, il);
-    } else {
-        h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-        h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
-    }
+    // fc_embedding/fc_hidden head of EXL3 Qwen3.8-Flash-Next). The reference MTP takes one RMS over the whole hc*n_embd
+    // row; only draft acceptance depends on it, and per stream drafts better with Qwen3.8-Flash-Next (3.63 vs 3.32 tokens
+    // per verify) and Qwen4-35B-A3B (3.84 vs 3.75 Q8_0, 3.83 vs 3.62 IQ4_XS GGUF)
+    ggml_tensor * h_norm = build_norm(ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens), ggml_reshape_2d(ctx0, layer.nextn.hnorm, n_embd, hc),
+            nullptr, LLM_NORM_RMS, il);
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
@@ -856,13 +846,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     cb(z, "z", il);
 
     // decode batches of EXL3 weights: both projections read input and neither depends on the convolution or the
-    // recurrent state, so they go next to each other and the backend can run them as one grouped pair;
-    // LLAMA_EXL3_GDN_PAIR=0 leaves them where their users put them
-    static const bool group_projections = [] {
-        const char * value = getenv("LLAMA_EXL3_GDN_PAIR");
-        return !value || strcmp(value, "0") != 0;
-    }();
-    if (group_projections && ubatch.n_tokens <= 5 &&
+    // recurrent state, so they go next to each other and the backend can run them as one grouped pair
+    if (ubatch.n_tokens <= 5 &&
             model.exl3.count(model.layers[il].wqkv) && model.exl3.count(model.layers[il].wqkv_gate)) {
         ggml_build_forward_expand(gf, qkv_mixed);
         ggml_build_forward_expand(gf, z);

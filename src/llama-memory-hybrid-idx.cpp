@@ -49,8 +49,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
         filter_attn, filter_recr),
     compact_pool(filter_idx && model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool_row == 2 &&
-        model.hparams.indexer_kpool > 1 && (!unified || n_seq_max < model.hparams.indexer_kpool) &&
-        (!std::getenv("LLAMA_INDEXER_COMPACT") || std::atoi(std::getenv("LLAMA_INDEXER_COMPACT")) != 0)),
+        model.hparams.indexer_kpool > 1 && (!unified || n_seq_max < model.hparams.indexer_kpool)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own

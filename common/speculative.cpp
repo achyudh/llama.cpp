@@ -2031,7 +2031,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // first step, for the rows accept() keeps, so the MTP layer runs once instead of twice per cycle and rejected
     // drafts never enter the draft KV. A process() call that comes first decodes the kept rows below its own first
     // position and drops the rest (a checkpoint replay decodes them again). The rows keep host copies of their hidden
-    // rows: the target's device rows are overwritten by the next target decode. LLAMA_MTP_DEFER=0 turns it off.
+    // rows: the target's device rows are overwritten by the next target decode.
     using deferred_row = common_mtp_state::row;
     static constexpr int32_t n_defer_max = 64;          // a verify has 1 + n_draft rows
     bool defer_catchup = false;
@@ -2120,8 +2120,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        const char * defer_env = getenv("LLAMA_MTP_DEFER");
-        defer_catchup = !is_mem_shared && !chain_heads && !(defer_env && strcmp(defer_env, "0") == 0);
+        defer_catchup = !is_mem_shared && !chain_heads;
         defer_next.assign(n_seq, false);
         defer_cur.assign(n_seq, false);
         defer_rows.assign(n_seq, {});

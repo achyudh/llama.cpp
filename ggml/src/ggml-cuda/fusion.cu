@@ -1998,7 +1998,7 @@ static void ggml_cuda_mark_exl3_f16_experts(ggml_backend_cuda_context * cuda_ctx
 
 // SwiGLU -> EXL3 projection above 8 rows: the projection's input transform computes the SwiGLU
 static int ggml_cuda_try_fuse_exl3_swiglu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_exl3_swiglu_enabled() || !cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const int j = ggml_cuda_exl3_swiglu_consumer(cgraph, i);
@@ -2015,7 +2015,7 @@ static int ggml_cuda_try_fuse_exl3_swiglu(ggml_backend_cuda_context * cuda_ctx, 
 
 // SIGMOID -> MUL -> dense EXL3 projection above 8 rows: the projection's input transform computes the gated input
 static int ggml_cuda_try_fuse_exl3_sigmoid_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (!ggml_cuda_exl3_swiglu_enabled() || !cuda_ctx->stream_context().concurrent_events.empty()) {
+    if (!cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const int j = ggml_cuda_exl3_sigmoid_gate_consumer(cgraph, i);
@@ -2114,17 +2114,10 @@ static bool ggml_cuda_mul_mat_takes_mmvf(ggml_backend_cuda_context & ctx, const 
         ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false);
 }
 
-// GGML_CUDA_HC_DOWN_INJECT=0 turns it off: the down projection of a Flash-Next hyper-connection mix, MUL_MAT(w_down, x)
-// -> SCALE -> UNARY(SILU), and the inject projection MUL_MAT(w_inject, x) of the same normed input in one launch at 1-5
-// columns (ggml_cuda_op_hc_down_inject). The model builds the inject projection after the gated mix; graph_optimize
-// moves it in after the down projection, before allocation, so the node order is MUL_MAT, MUL_MAT, SCALE, UNARY.
-static bool ggml_cuda_hc_down_inject_enabled() {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_CUDA_HC_DOWN_INJECT");
-        return !value || atoi(value) != 0;
-    }();
-    return enabled;
-}
+// The down projection of a Flash-Next hyper-connection mix, MUL_MAT(w_down, x) -> SCALE -> UNARY(SILU), and the inject
+// projection MUL_MAT(w_inject, x) of the same normed input in one launch at 1-5 columns (ggml_cuda_op_hc_down_inject).
+// The model builds the inject projection after the gated mix; graph_optimize moves it in after the down projection,
+// before allocation, so the node order is MUL_MAT, MUL_MAT, SCALE, UNARY.
 
 // down is the down projection of a hyper-connection mix and inject the inject projection of its input
 static bool ggml_cuda_is_hc_down_inject(const ggml_tensor * down, const ggml_tensor * inject) {
@@ -2143,7 +2136,7 @@ static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context & ctx, co
     static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
     constexpr int n_ops = sizeof(ops) / sizeof(ops[0]);
     const int outputs[] = { i + 1, i + 3 };
-    if (!ggml_cuda_hc_down_inject_enabled() || !ctx.stream_context().concurrent_events.empty() ||
+    if (!ctx.stream_context().concurrent_events.empty() ||
             !ggml_can_fuse_subgraph(cgraph, i, n_ops, ops, outputs, 2)) {
         return 0;
     }
@@ -2170,12 +2163,6 @@ static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context & ctx, co
 // G2, prefill batches on RDNA4: the routed MoE reduction, the ADD of the shared expert and the hc_post of the combine
 // [-> RMS_NORM -> MUL, the next mix's norm] in one kernel (ggml_cuda_op_moe_hc). graph_optimize groups the chain: the nodes
 // the model builds between the reduction and the hc_post that the chain does not use (the shared expert) move before it.
-// GGML_CUDA_MOE_HC=0 turns G2 off (GGML_CUDA_HC_POST_FUSION=0 turns off G1 and G2)
-static bool ggml_cuda_moe_hc_enabled(int device) {
-    static const bool enabled = getenv("GGML_CUDA_MOE_HC") == nullptr || atoi(getenv("GGML_CUDA_MOE_HC")) != 0;
-    return enabled && ggml_cuda_hc_post_fusion_enabled(device);
-}
-
 static bool ggml_cuda_moe_hc_shape(const ggml_cuda_moe_weighted_reduction_match & reduction) {
     const ggml_tensor * e = reduction.experts;
     return ggml_cuda_moe_hc_supported(e->ne[0], e->ne[1]) && e->ne[2] > 8 && e->ne[2] <= INT_MAX / 8 && e->ne[3] == 1;
@@ -2434,7 +2421,7 @@ static void ggml_cuda_mark_exl3_f16_experts(ggml_backend_cuda_context * cuda_ctx
     const ggml_tensor * mm = cgraph->nodes[i];
     if (!ggml_cuda_exl3_f16_experts_enabled() || mm->op != GGML_OP_MUL_MAT_EXL3 || !mm->src[4] || mm->ne[2] <= 8 ||
             (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1 ||
-            !ggml_cuda_moe_hc_enabled(cuda_ctx->device) || !cuda_ctx->stream_context().concurrent_events.empty()) {
+            !ggml_cuda_hc_post_fusion_enabled(cuda_ctx->device) || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return;
     }
     for (int c = i + 1; c < cgraph->n_nodes && c <= i + 64; ++c) {
@@ -2510,13 +2497,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // two adjacent dense EXL3 projections of one input, separated only by views (build_lora_mm reshapes), run grouped;
-    // GGML_CUDA_EXL3_GROUP_PAIR=0 runs them separately
-    static const bool exl3_group_pair = [] {
-        const char * value = getenv("GGML_CUDA_EXL3_GROUP_PAIR");
-        return !value || strcmp(value, "0") != 0;
-    }();
-    if (exl3_group_pair && node->op == GGML_OP_MUL_MAT_EXL3 && !node->src[4] &&
+    // two adjacent dense EXL3 projections of one input, separated only by views (build_lora_mm reshapes), run grouped
+    if (node->op == GGML_OP_MUL_MAT_EXL3 && !node->src[4] &&
             node->ne[1] >= 1 && node->ne[1] <= 5 && node->ne[2] == 1 && node->ne[3] == 1 &&
             cuda_ctx->stream_context().concurrent_events.empty()) {
         int next = i + 1;
@@ -2577,7 +2559,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (node->op == GGML_OP_MUL) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            if (ggml_cuda_moe_hc_enabled(cuda_ctx->device) && cuda_ctx->stream_context().concurrent_events.empty()) {
+            if (ggml_cuda_hc_post_fusion_enabled(cuda_ctx->device) && cuda_ctx->stream_context().concurrent_events.empty()) {
                 ggml_cuda_moe_hc_args args;
                 const int n_fused = ggml_cuda_match_moe_hc(cgraph, i, match, args);
                 if (n_fused > 0 && ggml_cuda_moe_hc_memory_ok(args)) {
@@ -3083,13 +3065,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // the gate of a shared expert at decode widths: one launch for SIGMOID, the broadcast MUL and the ADD
-    // (GGML_CUDA_SIGMOID_MUL_ADD=0 turns it off)
     if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && node->ne[1] <= 8) {
-        static const bool enabled = [] {
-            const char * value = getenv("GGML_CUDA_SIGMOID_MUL_ADD");
-            return !value || atoi(value) != 0;
-        }();
-        if (enabled && ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 }) &&
+        if (ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 }) &&
                 ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
             return 2;
         }
@@ -3155,51 +3132,47 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
     }
     // a SwiGLU fused into the EXL3 projection after it: its inputs are read until the projection has written its output
-    if (ggml_cuda_exl3_swiglu_enabled()) {
-        for (int i = 0; i < cgraph->n_nodes; ++i) {
-            const int js = ggml_cuda_exl3_swiglu_consumer(cgraph, i);
-            const int jg = js < 0 ? ggml_cuda_exl3_sigmoid_gate_consumer(cgraph, i) : -1;
-            const int j = js >= 0 ? js : jg;
-            if (j < 0) {
-                continue;
-            }
-            const ggml_tensor * mm = cgraph->nodes[j];
-            if (mm->src[4] ? mm->ne[2] <= 8 : ggml_nrows(mm) <= 8) {
-                continue;
-            }
-            // the SwiGLU's gate and up, or the sigmoid's input and the MUL's other operand
-            const ggml_tensor * inputs[2] = { cgraph->nodes[i]->src[0], cgraph->nodes[i]->src[1] };
-            if (jg >= 0) {
-                const ggml_tensor * mul = cgraph->nodes[i + 1];
-                inputs[1] = mul->src[0] == cgraph->nodes[i] ? mul->src[1] : mul->src[0];
-            }
-            for (const ggml_tensor * t : inputs) {
-                if (t) {
-                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), cgraph->nodes[j]);
-                }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const int js = ggml_cuda_exl3_swiglu_consumer(cgraph, i);
+        const int jg = js < 0 ? ggml_cuda_exl3_sigmoid_gate_consumer(cgraph, i) : -1;
+        const int j = js >= 0 ? js : jg;
+        if (j < 0) {
+            continue;
+        }
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (mm->src[4] ? mm->ne[2] <= 8 : ggml_nrows(mm) <= 8) {
+            continue;
+        }
+        // the SwiGLU's gate and up, or the sigmoid's input and the MUL's other operand
+        const ggml_tensor * inputs[2] = { cgraph->nodes[i]->src[0], cgraph->nodes[i]->src[1] };
+        if (jg >= 0) {
+            const ggml_tensor * mul = cgraph->nodes[i + 1];
+            inputs[1] = mul->src[0] == cgraph->nodes[i] ? mul->src[1] : mul->src[0];
+        }
+        for (const ggml_tensor * t : inputs) {
+            if (t) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), cgraph->nodes[j]);
             }
         }
     }
     // the inject projection of a hyper-connection mix in after its down projection (ggml_cuda_try_fuse_hc_down_inject).
     // The model builds it just before the combine, after the whole attention or FFN block; it only reads the normed
     // input, so it may run earlier unless a node in between writes into that input. The search ends at the next mix.
-    if (ggml_cuda_hc_down_inject_enabled()) {
-        for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
-            const ggml_tensor * down = cgraph->nodes[i];
-            if (down->op != GGML_OP_MUL_MAT || down->src[0]->ne[0] != 10240 || down->src[0]->ne[1] != 320) {
-                continue;
+    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+        const ggml_tensor * down = cgraph->nodes[i];
+        if (down->op != GGML_OP_MUL_MAT || down->src[0]->ne[0] != 10240 || down->src[0]->ne[1] != 320) {
+            continue;
+        }
+        const ggml_tensor * x_base = down->src[1]->view_src ? down->src[1]->view_src : down->src[1];
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (ggml_cuda_is_hc_down_inject(down, t)) {
+                std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
+                break;
             }
-            const ggml_tensor * x_base = down->src[1]->view_src ? down->src[1]->view_src : down->src[1];
-            for (int j = i + 1; j < cgraph->n_nodes; ++j) {
-                const ggml_tensor * t = cgraph->nodes[j];
-                if (ggml_cuda_is_hc_down_inject(down, t)) {
-                    std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
-                    break;
-                }
-                if ((!ggml_cuda_is_view_or_noop(t) && (t == x_base || t->view_src == x_base)) ||
-                        (t->op == GGML_OP_MUL_MAT && t->src[0]->ne[0] == 10240 && t->src[0]->ne[1] == 320)) {
-                    break;
-                }
+            if ((!ggml_cuda_is_view_or_noop(t) && (t == x_base || t->view_src == x_base)) ||
+                    (t->op == GGML_OP_MUL_MAT && t->src[0]->ne[0] == 10240 && t->src[0]->ne[1] == 320)) {
+                break;
             }
         }
     }
@@ -3249,7 +3222,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            if (ggml_cuda_moe_hc_enabled(cuda_ctx->device)) {
+            if (ggml_cuda_hc_post_fusion_enabled(cuda_ctx->device)) {
                 i = ggml_cuda_group_moe_hc(cgraph, i, match);
                 ggml_cuda_moe_hc_args args;
                 const int n_fused = ggml_cuda_match_moe_hc(cgraph, i, match, args);

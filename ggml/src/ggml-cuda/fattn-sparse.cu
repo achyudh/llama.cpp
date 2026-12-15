@@ -459,7 +459,7 @@ static __global__ void fs_attend(
     }
 }
 
-// fs_attend with two staged chunks per step (decode rows only; GGML_CUDA_FS_PAIR=0 turns it off): the K of 2*FS_ROWS rows is staged
+// fs_attend with two staged chunks per step (decode rows only): the K of 2*FS_ROWS rows is staged
 // and scored at once, the second chunk in lanes FS_ROWS.. (idle in fs_attend), and Q comes from global memory at a
 // wave-uniform address instead of LDS. Every row's dot product, each chunk's online-softmax step and P V, and the order
 // of the chunks are those of fs_attend, so the output is bit-identical.
@@ -964,17 +964,14 @@ static void fs_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const 
             return;
         }
     }
-    static const bool pair = [] {
-        const char * env = getenv("GGML_CUDA_FS_PAIR");
-        return !env || atoi(env) != 0;
-    }();
-    if (pair && Q->ne[1] <= FS_MAX_Q) {
+    if (Q->ne[1] <= FS_MAX_Q) {
         fs_attend_pair<D, G, type_K, type_V><<<grid, G*WARP_SIZE, 0, ctx.stream()>>>(
             (const char *) Q->data, (const char *) K->data, (const char *) V->data, mask_d, idx, cnt,
             parts, meta, (float *) dst->data, scale, Q->ne[1], Q->ne[2], n_kv_max, mask_ne3,
             Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3], s31, s33);
         return;
     }
+    // a prefill whose heads per group are not a multiple of FS_HPW
     fs_attend<D, G, type_K, type_V><<<grid, G*WARP_SIZE, 0, ctx.stream()>>>(
         (const char *) Q->data, (const char *) K->data, (const char *) V->data, mask_d, idx, cnt,
         parts, meta, (float *) dst->data, scale, Q->ne[1], Q->ne[2], n_kv_max, mask_ne3,

@@ -12,7 +12,7 @@ static __device__ __forceinline__ float4 ggml_cuda_hc_post_identity(float4 x, fl
 }
 
 // RDNA4 paths of hc_post with an identity comb: four columns per thread (prefill), and fused with the RMS norm after it
-// (ggml_cuda_op_hc_post_rms_norm). GGML_CUDA_HC_POST_FUSION=0 turns both off.
+// (ggml_cuda_op_hc_post_rms_norm), and the MoE reduction fused with hc_post (ggml_cuda_op_moe_hc); true on RDNA4
 bool ggml_cuda_hc_post_fusion_enabled(int device);
 
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

@@ -422,12 +422,8 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
 #ifdef GGML_USE_HIP
-    // the indexer selection of a verify (2-8 rows, k 512) in one block per row; GGML_CUDA_TOP_K_FEW_ROWS=0 turns it off
-    static const bool few_rows = [] {
-        const char * value = getenv("GGML_CUDA_TOP_K_FEW_ROWS");
-        return !value || strcmp(value, "0") != 0;
-    }();
-    if (few_rows && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) &&
+    // the indexer selection of a verify (2-8 rows, k 512) in one block per row
+    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) &&
             nrows >= 2 && nrows <= 8 && ncols >= 4096 && ncols <= 32768 && k == 512) {
         if (ncols <= 8192) { top_k_few_rows<256><<<nrows, 256, 0, stream>>>(src0_d, dst_d, ncols, k); }
         else { top_k_few_rows<1024><<<nrows, 1024, 0, stream>>>(src0_d, dst_d, ncols, k); }

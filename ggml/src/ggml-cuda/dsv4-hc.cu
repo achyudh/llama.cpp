@@ -213,8 +213,7 @@ static __global__ void dsv4_hc_post(
 }
 
 bool ggml_cuda_hc_post_fusion_enabled(int device) {
-    static const bool enabled = getenv("GGML_CUDA_HC_POST_FUSION") == nullptr || atoi(getenv("GGML_CUDA_HC_POST_FUSION")) != 0;
-    return enabled && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc);
+    return GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc);
 }
 
 // identity comb, F32, contiguous: one block row per (token, stream), four columns per thread

@@ -552,28 +552,13 @@ static void exl3_matrix_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mod
     if constexpr (bits_x2 == 7 || bits_x2 == 8) {
         if (a.ids && a.assignments > a.used && a.assignments <= 64 &&
                 (mode == GGML_EXL3_F32_FRAGMENT || mode == GGML_EXL3_F32_ROWS)) {
-            static const bool reuse = [] {
-                const char * value = getenv("GGML_CUDA_EXL3_ROUTED_REUSE");
-                GGML_ASSERT(!value || !strcmp(value, "0") || !strcmp(value, "1"));
-                return !value || !strcmp(value, "1");
-            }();
-            if (reuse) { exl3_matrix_routed_rows<bits_x2, 4, fill><<<grid, 128, 0, stream>>>(a); return; }
+            exl3_matrix_routed_rows<bits_x2, 4, fill><<<grid, 128, 0, stream>>>(a);
+            return;
         }
     }
     if (mode == GGML_EXL3_F16_DOT) { exl3_matrix_fragment<bits_x2, true, pair, fill><<<grid, 128, 0, stream>>>(a); }
     else if (mode == GGML_EXL3_F32_FRAGMENT || mode == GGML_EXL3_F32_ROWS) { exl3_matrix_fragment<bits_x2, false, pair, fill><<<grid, 128, 0, stream>>>(a); }
     else { exl3_matrix_f32<bits_x2><<<grid, 128, 0, stream>>>(a); }
-}
-
-// K5/K6/K7/K8 decode two adjacent weights from one word-pair window, with the same arithmetic per weight;
-// GGML_CUDA_EXL3_PAIRED=0 selects the per-weight decoder, for comparisons
-static bool exl3_paired_decoder() {
-    static const bool paired = [] {
-        const char * value = getenv("GGML_CUDA_EXL3_PAIRED");
-        GGML_ASSERT(!value || !strcmp(value, "0") || !strcmp(value, "1"));
-        return !value || !strcmp(value, "1");
-    }();
-    return paired;
 }
 
 void ggml_cuda_exl3_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mode mode,
@@ -585,15 +570,14 @@ void ggml_cuda_exl3_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mode mo
         else { exl3_transform<float, true><<<grid, 32 * EXL3_TRANSFORM_ROWS, 0, stream>>>(a); }
     }
     if (stage == GGML_EXL3_MATRIX || stage == GGML_EXL3_ALL) {
-        const bool paired = exl3_paired_decoder();
         switch (a.bits_x2) {
             case 7:  if (a.fills) { exl3_matrix_launch<7, false, true>(a, mode, stream); } else { exl3_matrix_launch<7>(a, mode, stream); } break;
             case 8:  if (a.fills) { exl3_matrix_launch<8, false, true>(a, mode, stream); } else { exl3_matrix_launch<8>(a, mode, stream); } break;
-            // the fills of K5..K8 copy the tile's words and decode them with the paired decoder
+            // K5..K8 decode two adjacent weights from one word-pair window, with the same arithmetic per weight; their
+            // fills copy the tile's words and decode them the same way
 #define EXL3_MATRIX_CASE(bits) case bits: \
             if (a.fills) { exl3_matrix_launch<bits, true, true>(a, mode, stream); } \
-            else if (paired) { exl3_matrix_launch<bits, true>(a, mode, stream); } \
-            else { exl3_matrix_launch<bits>(a, mode, stream); } break
+            else { exl3_matrix_launch<bits, true>(a, mode, stream); } break
             EXL3_MATRIX_CASE(10);
             EXL3_MATRIX_CASE(12);
             EXL3_MATRIX_CASE(14);
@@ -1050,7 +1034,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
 // Runs two dense 1-5 row projections that read the same input (e.g. a shared expert's gate and up, or a GDN layer's
 // input and z) as one grouped launch sequence. Returns false, having done nothing, when the pair does not qualify; the
-// caller then runs them separately. GGML_CUDA_EXL3_UNEQUAL_PAIR=0 keeps pairs of different widths apart.
+// caller then runs them separately.
 bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
 #ifdef GGML_USE_HIP
     if (a->src[1]->data != b->src[1]->data || !ggml_are_same_shape(a->src[1], b->src[1]) ||
@@ -1058,16 +1042,6 @@ bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, gg
             ggml_get_op_params_i32(a, 0) != ggml_get_op_params_i32(b, 0)) {
         return false;
     }
-    if (a->ne[0] != b->ne[0]) {
-        static const bool enabled = [] {
-            const char * value = getenv("GGML_CUDA_EXL3_UNEQUAL_PAIR");
-            return !value || strcmp(value, "0") != 0;
-        }();
-        if (!enabled) { return false; }
-    }
-    const int bits = ggml_get_op_params_i32(a, 0);
-    // the grouped kernels use the paired decoder only; the per-weight comparison goes through the separate launches
-    if (bits > 8 && !exl3_paired_decoder()) { return false; }
     for (const auto * t : {a, b}) {
         if (t->src[4] || t->src[5] || t->src[6] || !ggml_is_contiguous(t) ||
                 t->ne[1] < 1 || t->ne[1] > 5 || t->ne[2] != 1 || t->ne[3] != 1 ||
@@ -1075,6 +1049,7 @@ bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, gg
             return false;
         }
     }
+    const int bits = ggml_get_op_params_i32(a, 0);
     const int k = a->src[2]->ne[0], rows = a->ne[1];
     ggml_cuda_pool_alloc<float> x0(ctx.pool(), size_t(rows)*k), x1(ctx.pool(), size_t(rows)*k);
     ggml_cuda_pool_alloc<float> y0(ctx.pool(), size_t(rows)*a->ne[0]), y1(ctx.pool(), size_t(rows)*b->ne[0]);
@@ -1125,35 +1100,20 @@ static void exl3_dense_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         const int n_cols = std::min(chunk, n - n0);
         exl3_decode_f16_launch(args, w.get(), n0, n_cols, stream);
         const int blocks = n_cols / gemm_wmma::BN * ((assignments + 127) / 128);
-        // X straight to registers (gemm_f16_wmma_dtv), 3-10% faster than through LDS and the same arithmetic;
-        // GGML_CUDA_GEMM_DTV=0 stages X in LDS (gemm_f16_wmma)
-        static const bool dtv = [] { const char * v = getenv("GGML_CUDA_GEMM_DTV"); return !v || strcmp(v, "0") != 0; }();
-        if (dtv) {
-            gemm_f16_wmma_dtv<128><<<blocks, gemm_wmma::THREADS, 0, stream>>>(xh.get(), w.get(), args.svh, args.dst,
-                                                                            assignments, n, k, n0);
-        } else {
-            gemm_f16_wmma<128, true><<<blocks, gemm_wmma::THREADS, 0, stream>>>(xh.get(), w.get(), args.svh, args.dst,
-                                                                              assignments, n, k, n0);
-        }
+        // X straight to registers (gemm_f16_wmma_dtv), 3-10% faster than through LDS and the same arithmetic
+        gemm_f16_wmma_dtv<128><<<blocks, gemm_wmma::THREADS, 0, stream>>>(xh.get(), w.get(), args.svh, args.dst,
+                                                                        assignments, n, k, n0);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 #endif
 
-bool ggml_cuda_exl3_swiglu_enabled() {
-    static const bool enabled = [] {
-        const char * value = getenv("GGML_CUDA_EXL3_SWIGLU");
-        return !value || strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
-
 // The SwiGLU glu (GGML_GLU_OP_SWIGLU, split or the two halves of one tensor) of the input of an EXL3 projection above
 // 8 rows, computed by the projection's input transform instead of a separate pass. The arithmetic is the separate
-// pass's. GGML_CUDA_EXL3_SWIGLU=0 keeps them apart.
+// pass's.
 bool ggml_cuda_op_mul_mat_exl3_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * glu) {
 #ifdef GGML_USE_HIP
-    if (!ggml_cuda_exl3_swiglu_enabled() || dst->op != GGML_OP_MUL_MAT_EXL3 || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+    if (dst->op != GGML_OP_MUL_MAT_EXL3 || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
             dst->src[1]->data != glu->data || !ggml_is_contiguous(dst->src[1]) || !ggml_is_contiguous(glu) ||
             ggml_nelements(dst->src[1]) != ggml_nelements(glu) || glu->type != GGML_TYPE_F32 ||
             !ggml_cuda_supports_exl3(dst, ggml_cuda_info().devices[ctx.device].cc)) {
@@ -1201,12 +1161,11 @@ bool ggml_cuda_op_mul_mat_exl3_swiglu(ggml_backend_cuda_context & ctx, ggml_tens
 }
 
 // A dense EXL3 projection above 8 rows whose input is mul = x * sigmoid(unary->src[0]) (the fused unary + mul of
-// ggml_cuda_op_unary_mul), computed by its input transform with the same arithmetic. GGML_CUDA_EXL3_SWIGLU=0 keeps
-// them apart as well.
+// ggml_cuda_op_unary_mul), computed by its input transform with the same arithmetic.
 bool ggml_cuda_op_mul_mat_exl3_sigmoid_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * unary,
                                             const ggml_tensor * mul) {
 #ifdef GGML_USE_HIP
-    if (!ggml_cuda_exl3_swiglu_enabled() || dst->op != GGML_OP_MUL_MAT_EXL3 || dst->src[4] || unary->op != GGML_OP_UNARY ||
+    if (dst->op != GGML_OP_MUL_MAT_EXL3 || dst->src[4] || unary->op != GGML_OP_UNARY ||
             ggml_get_unary_op(unary) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL ||
             (mul->src[0] != unary && mul->src[1] != unary) || dst->src[1]->data != mul->data ||
             !ggml_is_contiguous(dst->src[1]) || !ggml_is_contiguous(mul) || ggml_nelements(dst->src[1]) != ggml_nelements(mul) ||

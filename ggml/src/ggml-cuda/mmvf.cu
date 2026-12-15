@@ -325,15 +325,6 @@ static __global__ void mul_mat_vec_hc_down_inject(
     }
 }
 
-static bool mul_mat_vec_hc_reduce_enabled() {
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_CUDA_MMV_HC_REDUCE");
-        GGML_ASSERT(!value || !strcmp(value, "0") || !strcmp(value, "1"));
-        return !value || !strcmp(value, "1");
-    }();
-    return enabled;
-}
-
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -954,36 +945,27 @@ void launch_mul_mat_vec_f_cuda(
 
     // The block size loop below picks 160 threads for 320 columns, one half2 product per thread and five warp sums; one warp per
     // output reproduces those sums and their padded reduction without block barriers (Flash-Next hyper-connection expansion).
-    // 2-5 columns reduce the 5*ncols warp sums with one reduce-scatter (same sums, bit-identical). GGML_CUDA_MMV_HC_WARPS=0
-    // selects the block kernel and 1 the warp kernel for every width, for comparisons
+    // 2-5 columns reduce the 5*ncols warp sums with one reduce-scatter (same sums, bit-identical)
     if constexpr (std::is_same_v<T, half> && std::is_same_v<type_acc, half> && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> &&
                   ncols_dst <= 5) {
         if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
                 ncols == 320 && nrows == 10240 && !has_fusion && !ids &&
                 nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
                 nsamples_x == 1 && nsamples_dst == 1 && nsamples_or_ntokens == 1) {
-            static const int hc_warp = [] {
-                const char * value = std::getenv("GGML_CUDA_MMV_HC_WARPS");
-                GGML_ASSERT(!value || !strcmp(value, "0") || !strcmp(value, "1") || !strcmp(value, "2"));
-                return value ? atoi(value) : 2;
-            }();
-            if (hc_warp == 2 && ncols_dst >= 2) {
+            if constexpr (ncols_dst >= 2) {
                 mul_mat_vec_hc_scatter<half, ncols_dst, 1><<<dim3(nrows), dim3(warp_size, 1), 0, stream>>>(
                     x, y, dst, stride_row, stride_col_y, stride_col_dst);
-                CUDA_CHECK(cudaGetLastError());
-                return;
-            }
-            if (hc_warp) {
+            } else {
                 mul_mat_vec_hc_warp<half, ncols_dst, 1><<<dim3(nrows), dim3(warp_size, 1), 0, stream>>>(
                     x, y, dst, stride_row, stride_col_y, stride_col_dst);
-                CUDA_CHECK(cudaGetLastError());
-                return;
             }
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
     }
 
     // Flash-Next hyper-connection reduction: the hard-coded 5120 half2 columns and 128 threads keep the block kernel's
-    // 256 streams and reduction order (see mul_mat_vec_hc_reduce). GGML_CUDA_MMV_HC_REDUCE=0 selects the block kernel
+    // 256 streams and reduction order (see mul_mat_vec_hc_reduce)
     if constexpr (std::is_same_v<T, half> && std::is_same_v<type_acc, half> && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float> &&
                   ncols_dst <= 5) {
         if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
@@ -991,11 +973,9 @@ void launch_mul_mat_vec_f_cuda(
                 stride_row % 8 == 0 && stride_col_y % 4 == 0 && uintptr_t(x) % 16 == 0 && uintptr_t(y) % 16 == 0 &&
                 nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
                 nsamples_x == 1 && nsamples_dst == 1 && nsamples_or_ntokens == 1) {
-            if (mul_mat_vec_hc_reduce_enabled()) {
-                mul_mat_vec_hc_reduce<half, ncols_dst, 1><<<dim3(nrows), 128, 0, stream>>>(x, y, dst, stride_row, stride_col_y, stride_col_dst);
-                CUDA_CHECK(cudaGetLastError());
-                return;
-            }
+            mul_mat_vec_hc_reduce<half, ncols_dst, 1><<<dim3(nrows), 128, 0, stream>>>(x, y, dst, stride_row, stride_col_y, stride_col_dst);
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
     }
 
@@ -1144,7 +1124,7 @@ bool ggml_cuda_op_hc_down_inject(
     // the conditions under which mul_mat_vec_f runs the down projection as mul_mat_vec_hc_reduce; the inject projection
     // would run as the 256-thread block kernel, whose order that kernel reproduces for any number of rows
     if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[device].warp_size != 32 || !fast_fp16_available(cc) ||
-            !mul_mat_vec_hc_reduce_enabled() || mul_mat_vec_f_block_size(10240, device) != 256 ||
+            mul_mat_vec_f_block_size(10240, device) != 256 ||
             (w_down->type != GGML_TYPE_F16 && w_down->type != GGML_TYPE_Q8_0) || w_inject->type != GGML_TYPE_F16 ||
             x->type != GGML_TYPE_F32 ||
             w_down->ne[0] != 10240 || w_down->ne[1] != 320 || w_inject->ne[0] != 10240 || w_inject->ne[1] < 1 ||
@@ -1179,7 +1159,7 @@ bool ggml_cuda_mul_mat_vec_hc_q8_0(ggml_backend_cuda_context & ctx, const ggml_t
     const bool up   = src0->ne[0] == 320   && src0->ne[1] == 10240;
     if (!GGML_CUDA_CC_IS_RDNA4(cc) || ggml_cuda_info().devices[device].warp_size != 32 || !fast_fp16_available(cc) ||
             src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || !(down || up) ||
-            (down && (!mul_mat_vec_hc_reduce_enabled() || mul_mat_vec_f_block_size(10240, device) != 256)) ||
+            (down && mul_mat_vec_f_block_size(10240, device) != 256) ||
             !ggml_is_matrix(src0) || src0->nb[0] != sizeof(block_q8_0) || src0->nb[1] % sizeof(block_q8_0) ||
             src1->ne[0] != src0->ne[0] || src1->nb[0] != sizeof(float) || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             ncols_dst < 1 || ncols_dst > 5 || (src1->nb[1] / sizeof(float)) % 4 || uintptr_t(src1->data) % 16 ||

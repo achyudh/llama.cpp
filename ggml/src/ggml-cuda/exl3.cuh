@@ -14,7 +14,6 @@ bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, gg
 // an EXL3 projection above 8 rows whose input is the SwiGLU glu (split, or the two halves of one tensor), computed in
 // its input transform; false (nothing done) if they do not qualify
 bool ggml_cuda_op_mul_mat_exl3_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * glu);
-bool ggml_cuda_exl3_swiglu_enabled(); // GGML_CUDA_EXL3_SWIGLU, default on
 // a dense EXL3 projection above 8 rows whose input is mul = x * sigmoid(unary->src[0]), computed in its input transform
 bool ggml_cuda_op_mul_mat_exl3_sigmoid_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * unary,
                                             const ggml_tensor * mul);

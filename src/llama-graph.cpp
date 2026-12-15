@@ -2796,12 +2796,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
         // an EXL3 down projection above 8 rows computes the split SwiGLU in its input transform (the graph split at the
-        // expert copies would keep a backend fusion apart); LLAMA_EXL3_SWIGLU_FUSE=0 keeps the separate SwiGLU
-        static const bool exl3_swiglu_fuse = [] {
-            const char * value = getenv("LLAMA_EXL3_SWIGLU_FUSE");
-            return !value || strcmp(value, "0") != 0;
-        }();
-        if (exl3_swiglu_fuse && experts->op == GGML_OP_MUL_MAT_EXL3 && experts->src[1] == cur && cur->op == GGML_OP_GLU &&
+        // expert copies would keep a backend fusion apart)
+        if (experts->op == GGML_OP_MUL_MAT_EXL3 && experts->src[1] == cur && cur->op == GGML_OP_GLU &&
                 ggml_get_glu_op(cur) == GGML_GLU_OP_SWIGLU && cur->src[1] && ((const int32_t *) cur->op_params)[1] == 0 &&
                 !(cur->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             ggml_exl3_set_swiglu(experts, cur->src[0], cur->src[1]);

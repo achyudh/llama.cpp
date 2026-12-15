@@ -297,13 +297,9 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     if (dst->type == GGML_TYPE_I32) {
 #ifdef GGML_USE_HIP
         // a few rows (decode and verify) take bitmaps of the context length instead of the 256k-cell chunks, which fill
-        // fewer words of LDS and leave room for more blocks; GGML_CUDA_TOP_K_CELLS_COMPACT=0 turns it off
-        static const bool compact = [] {
-            const char * value = getenv("GGML_CUDA_TOP_K_CELLS_COMPACT");
-            return !value || strcmp(value, "0") != 0;
-        }();
+        // fewer words of LDS and leave room for more blocks
         const int64_t n_kv = ggml_get_op_params_i32(dst, 0);
-        if (compact && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
+        if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
                 ggml_nrows(dst) <= 8 && n_kv <= 131072) {
 #define CELLS_COMPACT_CASE(size) \
             if (n_kv <= size) { \

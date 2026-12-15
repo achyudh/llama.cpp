@@ -342,8 +342,6 @@ static void split_bank_projection(bool slot_order = false, bool readthrough = fa
 }
 
 static void grouped_projections() {
-    setenv("GGML_CUDA_EXL3_GROUP_PAIR", "1", 1);
-    setenv("GGML_CUDA_EXL3_UNEQUAL_PAIR", "1", 1);
     auto * backend = ggml_backend_cuda_init(0);
     assert(backend);
     for (int rate : {7, 8, 10, 12, 14}) {

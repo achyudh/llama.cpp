@@ -14,9 +14,7 @@
 
 // the first device buffer type in list whose device runs an EXL3 projection of this shape, or null
 static ggml_backend_buffer_type_t exl3_device_buft(const buft_list_t * list, int64_t k, int64_t n, int bits_x2, int64_t experts) {
-    // LLAMA_EXL3_DENSE_HOST=1 keeps dense banks in host memory, to compare placements
-    static const bool host = getenv("LLAMA_EXL3_DENSE_HOST") && atoi(getenv("LLAMA_EXL3_DENSE_HOST"));
-    if (!list || host) {
+    if (!list) {
         return nullptr;
     }
     ggml_init_params params = { ggml_tensor_overhead()*8, nullptr, true };
