@@ -991,10 +991,6 @@ void llama_moe_cache_exl3_impl::attach_kv(llama_kv_cache & kv) {
         end[t] = ggml_nbytes(kv_tensors[t]) / 256 * 256;
     }
     constexpr uint32_t min_row = 1024; // rows a context always uses
-    size_t host_bytes = 0;
-    for (const auto & g : groups) {
-        host_bytes += g->host_bytes;
-    }
     std::vector<size_t> taken(groups.size(), 0);
     for (;;) {
         size_t ig = 0;
