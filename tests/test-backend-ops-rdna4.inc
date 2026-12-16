@@ -578,7 +578,7 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 10240, rows, 320, {1, 1}, {1, 1}));
     }
     // prefill: routed gate/up and down over 512 experts, 10 per token
-    for (int rows : {512, 4096}) {
+    for (int rows : {512, 4096, 8192, 16384}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 640, 2560, 512, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 2560, 640, 512, 10, 10));
     }
