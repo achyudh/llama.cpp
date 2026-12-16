@@ -2028,14 +2028,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
-    // the [kern, 1, hc_dim] kernel keeps the file type, so cast it before it multiplies an f32 activation
-    ggml_tensor * conv_w = ggml_reshape_2d(ctx0, model.layers[il].ple_conv1d, kern, hc_dim);
-    if (conv_w->type != GGML_TYPE_F32) {
-        conv_w = ggml_cast(ctx0, conv_w, GGML_TYPE_F32);
+    ggml_tensor * w = model.layers[il].ple_conv1d;
+
+    ggml_tensor * conv_out;
+    if (cparams.fused_conv_2d_dw) {
+        // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
+        ggml_tensor * img = ggml_reshape_4d(ctx0, padded, padded->ne[0], 1, hc_dim, n_seqs);
+        ggml_tensor * knl = ggml_reshape_4d(ctx0, w, kern, 1, 1, hc_dim);
+        ggml_tensor * y   = ggml_conv_2d_dw_direct(ctx0, knl, img, 1, 1, 0, 0, dil, 1);
+        res->add_fused_node({LLM_FUSED_OP_CONV_2D_DW, y, il});
+
+        // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
+        conv_out = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, y, n_seq_tokens, hc_dim, n_seqs)));
+    } else {
+        // some backends have no dilated depthwise conv, so they keep the im2col + mul_mat form
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
     }
 
-    // [hc_dim, n_seq_tokens, n_seqs]: tap k of token t reads padded token t + k*dilation
-    ggml_tensor * conv_out = ggml_ssm_conv_dilated(ctx0, padded, conv_w, (int) dil);
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);

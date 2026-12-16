@@ -149,30 +149,6 @@ struct test_dsv4_hc_post_norm : public test_dsv4_hc {
     }
 };
 
-// GGML_OP_SSM_CONV with a dilation, alone or with its SILU (fused in the CUDA backend)
-struct test_ssm_conv_dilated : public test_case {
-    const std::array<int64_t, 4> ne_a;
-    const std::array<int64_t, 4> ne_b;
-    const int dilation;
-    const bool silu;
-
-    bool run_whole_graph() override { return silu; }
-
-    std::string vars() override {
-        return VARS_TO_STR4(ne_a, ne_b, dilation, silu);
-    }
-
-    test_ssm_conv_dilated(std::array<int64_t, 4> ne_a, std::array<int64_t, 4> ne_b, int dilation, bool silu)
-        : ne_a(ne_a), ne_b(ne_b), dilation(dilation), silu(silu) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_a.data());
-        ggml_tensor * b   = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_b.data());
-        ggml_tensor * out = ggml_ssm_conv_dilated(ctx, a, b, dilation);
-        return silu ? ggml_silu(ctx, out) : out;
-    }
-};
-
 // ggml/src/ggml-exl3.h
 extern "C" bool ggml_exl3_set_swiglu(ggml_tensor * op, ggml_tensor * gate, ggml_tensor * up);
 
@@ -535,15 +511,6 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_cells_equal(1024, 2051, GGML_TYPE_Q8_0, true));
-
-    // dilated (the PLE conv of Qwen4Exp: 4 taps 3 tokens apart)
-    for (int64_t n_t : {1, 5, 64}) {
-        for (int64_t n_s : {1, 2}) {
-            for (bool silu : {false, true}) {
-                test_cases.emplace_back(new test_ssm_conv_dilated({9 + n_t, 1024, n_s, 1}, {4, 1024, 1, 1}, 3, silu));
-            }
-        }
-    }
 
     // the Flash-Next hyper-connection projections at decode widths: expansion 320 -> 10240 and reduction 10240 -> 320
     for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8}) {

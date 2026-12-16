@@ -1,5 +1,4 @@
 #include "common-context.cuh"
-#include "ssm-conv.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "common-math.cuh"
@@ -1062,7 +1061,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     const ggml_tensor * conv = cgraph->nodes[k];
     const ggml_tensor * w    = conv->src[1];
     const ggml_tensor * out  = cgraph->nodes[k + 1];
-    if (conv->op != GGML_OP_SSM_CONV || ggml_cuda_ssm_conv_dilated(conv) || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cc || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
         w->ne[0] != K || w->ne[1] != C || out->op != GGML_OP_RESHAPE || out->src[0] != conv || out->ne[0] != C || out->ne[1] != Ts*S) {
         return 0;
     }
