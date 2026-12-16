@@ -58,11 +58,12 @@ bool ggml_cuda_supports_exl3(const ggml_tensor * op, int cc) {
             (op->src[5] && op->src[5]->ne[1] > INT_MAX)) {
         return false;
     }
-    // Banks above 8 rows go through an FP16 GEMM whose input copy is bounded (a transform block row per 4 rows); a
-    // routed one counts its experts in LDS.
+    // Banks above 8 rows go through an FP16 GEMM (a transform block row per 4 rows). A dense one copies its whole input,
+    // so the copy is bounded; a routed one rotates its input in 32 MiB chunks and counts its experts in LDS.
     if (rows > 8) {
-        return assignments <= 4 * 65535 && assignments * k <= 256 * 1024 * 1024 &&
-            (!op->src[4] || (op->src[5] ? op->src[5]->ne[1] : op->src[0]->ne[2]) <= EXL3_ROUTE_MAX_EXPERTS);
+        return assignments <= 4 * 65535 && (op->src[4] ?
+            (op->src[5] ? op->src[5]->ne[1] : op->src[0]->ne[2]) <= EXL3_ROUTE_MAX_EXPERTS :
+            assignments * k <= 256 * 1024 * 1024);
     }
     // Bound the decode workspace and grid.
     return rows <= 8 && assignments <= 512 && assignments * (k + n) <= 16 * 1024 * 1024;
