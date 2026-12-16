@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-env-settings.h"
+#include "llama-exl3-runtime.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -1747,7 +1748,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
-                        const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+                        const llama_kv_cache_context * mctx, const llama_exl3_runtime * exl3) : model(model), mctx(mctx), exl3(exl3) {}
     virtual ~llm_graph_input_qwen4exp_ple() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
@@ -1765,6 +1766,9 @@ public:
 
     // the predecessor tokens live in the attention KV cells (ext.tok), or in the ubatch if there is no memory
     const llama_kv_cache_context * mctx;
+
+    // the n-gram rows it may have gathered ahead of this ubatch (EXL3 n-gram table), or nullptr
+    const llama_exl3_runtime * exl3;
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
@@ -1857,8 +1861,9 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     if (emb) {
         const int64_t t0 = ggml_time_us();
-        // rows gathered ahead of this ubatch by llama_context, if they are this ubatch's rows
-        const auto * ahead = ubatch->ngram.get();
+        // rows gathered ahead of this ubatch by the EXL3 runtime, if they are this ubatch's rows
+        const auto ahead_ptr = exl3 ? exl3->ngram_rows() : nullptr;
+        const auto * ahead = ahead_ptr.get();
         if (ahead && ahead->ids.size() >= idx.size() && std::equal(idx.begin(), idx.end(), ahead->ids.begin())) {
             try {
                 const auto rows_ahead = ahead->rows.get();
@@ -1939,7 +1944,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     const int64_t n_heads = hparams.ple_n_heads;
 
     // the attention cells see every ubatch regardless of the layer types
-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr, exl3);
 
     if (model.exl3_ngram_bits) {
         ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, hparams.ple_head_dim * n_heads, n_tokens);

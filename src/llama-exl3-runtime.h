@@ -3,8 +3,10 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <vector>
@@ -12,6 +14,15 @@
 struct llama_cparams;
 struct llama_model;
 struct llama_memory_i;
+struct llama_memory_context_i;
+struct llama_ubatch;
+
+// rows of the EXL3 n-gram table gathered ahead of a ubatch: ids are the table rows of its first tokens, in the order the
+// n-gram input computes them; the input takes the rows only if its own ids are a prefix of these
+struct llama_ngram_lookahead {
+    std::vector<int32_t> ids;
+    std::shared_future<std::shared_ptr<const std::vector<ggml_fp16_t>>> rows; // ple_head_dim values per id
+};
 struct llm_graph_context;
 class llama_expert_stream;
 class llama_moe_cache_exl3;
@@ -23,7 +34,13 @@ class llama_moe_cache_exl3;
 // The context and the graph call it at these points only:
 // - context: create; begin_ubatch, graph_allocated, then graph_done or graph_failed around each ubatch; first in the
 //   scheduler's copy callback, and as the alias and buffer replacement callbacks; memory_breakdown
-// - graph (llm_graph_params::exl3): build_lookup in build_moe_ffn, build_mm_id for the experts it gave slots
+// - graph (llm_graph_params::exl3): build_lookup in build_moe_ffn, build_mm_id for the experts it gave slots, and the
+//   n-gram rows gathered ahead (ngram_rows) for the PLE input of qwen4exp
+//
+// The n-gram lookahead (llama_env_settings::ngram_overlap): the EXL3 n-gram table does not fit in RAM next to the host
+// experts, so a prefill ubatch's rows mostly come from disk. While a prefill ubatch computes, host threads gather the
+// rows of the next one: the next ubatch of the decode call or, after the last, the first of the caller's next call (the
+// hint, llama_set_ngram_hint).
 class llama_exl3_runtime {
 public:
     // nullptr for a model without EXL3 weights or one that is not allocated. A draft context gets no cache or stream: it
@@ -62,6 +79,16 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // the n-gram lookahead: the predecessors a hint needs (0 when it is off), the caller's next decode call, the start
+    // of a decode call (the hint holds for it only), and after the inputs of each of its ubatches are set
+    uint32_t ngram_hint_history() const;
+    void set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
+                        const llama_token * prev, uint32_t n_prev);
+    void begin_decode();
+    void inputs_set(const llama_ubatch & ubatch, const llama_memory_context_i * mctx);
+    // the rows last gathered ahead, nullptr if none
+    std::shared_ptr<const llama_ngram_lookahead> ngram_rows() const { return ngram_ahead; }
+
 private:
     llama_exl3_runtime() = default;
 
@@ -69,6 +96,22 @@ private:
     void shared_graph_allocated(ggml_backend_sched_t sched);
 
     llama_exl3_runtime * parent = nullptr;
+
+    struct ngram_hint_t {
+        llama_seq_id             seq_id = 0;
+        llama_pos                pos    = -1; // of tokens[0]
+        std::vector<llama_token> tokens;
+        std::vector<llama_token> prev;        // the predecessors of tokens[0], oldest first, LLAMA_TOKEN_NULL if none
+    };
+    const llama_model * model = nullptr;
+    bool                ngram_on = false;
+    uint32_t            n_ubatch = 0;
+    ngram_hint_t        ngram_hint;      // for the caller's next decode call
+    ngram_hint_t        ngram_hint_call; // for the current one
+    std::shared_ptr<const llama_ngram_lookahead> ngram_ahead;
+
+    // gathers the rows of tokens [n_tokens], whose predecessors are prev [n_prev], on host threads
+    void ngram_launch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev);
 
     // declared in this order so that the stream, which reads cache slots, is freed first
     std::unique_ptr<llama_moe_cache_exl3> cache;

@@ -1,11 +1,15 @@
 #include "llama-exl3-runtime.h"
 
+#include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-env-settings.h"
 #include "llama-expert-stream.h"
+#include "llama-impl.h"
 #include "llama-memory-hybrid.h"
 #include "llama-model.h"
 #include "llama-moe-cache-exl3.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace {
@@ -36,6 +40,7 @@ llama_exl3_runtime_ptr llama_exl3_runtime::create(
         return nullptr;
     }
     llama_exl3_runtime_ptr rt(new llama_exl3_runtime());
+    rt->model = &model;
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
         rt->parent = parent;
         return rt;
@@ -48,6 +53,8 @@ llama_exl3_runtime_ptr llama_exl3_runtime::create(
         }
     }
     rt->stream = llama_expert_stream_create(model, backends);
+    rt->ngram_on = llama_get_env_settings().ngram_overlap && model.exl3_ngram_bits && model.per_layer_tok_embd;
+    rt->n_ubatch = cparams.n_ubatch;
     return rt;
 }
 
@@ -238,4 +245,81 @@ ggml_tensor * llama_exl3_runtime::build_mm_id(const llm_graph_context & g, ggml_
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_exl3_runtime::memory_breakdown() const {
     return cache ? cache->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
+}
+
+uint32_t llama_exl3_runtime::ngram_hint_history() const {
+    return ngram_on ? model->hparams.ple_ngram_size - 1 : 0;
+}
+
+void llama_exl3_runtime::set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
+        const llama_token * prev, uint32_t n_prev) {
+    ngram_hint = {};
+    if (!ngram_on || !tokens || !n_tokens || n_prev != ngram_hint_history() || (n_prev && !prev)) {
+        return;
+    }
+    const int32_t n_vocab = model->vocab.n_tokens();
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) {
+            return;
+        }
+    }
+    ngram_hint.seq_id = seq_id;
+    ngram_hint.pos    = pos;
+    ngram_hint.tokens.assign(tokens, tokens + std::min<uint32_t>(n_tokens, n_ubatch));
+    ngram_hint.prev.assign(prev, prev + n_prev);
+}
+
+void llama_exl3_runtime::begin_decode() {
+    ngram_hint_call = std::move(ngram_hint);
+    ngram_hint = {};
+}
+
+// gather the n-gram rows of the next prefill ubatch while this one computes: the next of this call, or after the last,
+// the first of the caller's next call
+void llama_exl3_runtime::inputs_set(const llama_ubatch & ubatch, const llama_memory_context_i * mctx) {
+    if (!ngram_on || !ubatch.token || ubatch.is_mixed() || ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0) {
+        return;
+    }
+    const uint32_t n_prev = ngram_hint_history();
+    const llama_seq_id seq = ubatch.seq_id[0][0];
+    const llama_pos    end = ubatch.pos[ubatch.n_tokens - 1] + 1;
+    const auto * hybrid = dynamic_cast<const llama_memory_hybrid_context *>(mctx);
+    const llama_ubatch * next = hybrid ? hybrid->get_next_ubatch() : nullptr;
+    if (next) {
+        // the next ubatch continues this one: its first predecessors are this ubatch's last tokens
+        if (next->token && !next->is_mixed() && next->n_tokens > 8 && next->n_seqs_unq == 1 &&
+                next->seq_id[0][0] == seq && next->pos[0] == end && ubatch.n_tokens >= n_prev) {
+            ngram_launch(next->token, next->n_tokens, ubatch.token + ubatch.n_tokens - n_prev, n_prev);
+        }
+    } else if (ngram_hint_call.tokens.size() > 8 && ngram_hint_call.seq_id == seq && ngram_hint_call.pos == end &&
+               ngram_hint_call.prev.size() == n_prev) {
+        ngram_launch(ngram_hint_call.tokens.data(), ngram_hint_call.tokens.size(), ngram_hint_call.prev.data(), n_prev);
+    }
+}
+
+void llama_exl3_runtime::ngram_launch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev) {
+    const size_t n_threads = (size_t) llama_get_env_settings().ngram_overlap_threads;
+    try {
+        // each token's predecessors, oldest first, as the n-gram input reads them from the KV cells
+        std::vector<llama_token> history(size_t(n_tokens)*n_prev);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            for (uint32_t j = 0; j < n_prev; ++j) {
+                const int64_t at = int64_t(i) + j - n_prev;
+                history[size_t(i)*n_prev + j] = at < 0 ? prev[at + n_prev] : tokens[at];
+            }
+        }
+        auto ahead = std::make_shared<llama_ngram_lookahead>();
+        ahead->ids.resize(size_t(n_tokens)*model->hparams.ple_n_heads);
+        model->get_ngram_indices(tokens, history.data(), n_tokens, ahead->ids.data());
+        const auto * weights = model;
+        ahead->rows = std::async(std::launch::async, [weights, n_threads, ids = ahead->ids] {
+            auto rows = std::make_shared<std::vector<ggml_fp16_t>>(ids.size()*weights->hparams.ple_head_dim);
+            weights->get_ngram_rows(ids.data(), ids.size(), rows->data(), rows->size(), n_threads);
+            return std::shared_ptr<const std::vector<ggml_fp16_t>>(std::move(rows));
+        }).share();
+        ngram_ahead = std::move(ahead);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: n-gram lookahead failed: %s\n", __func__, e.what());
+        ngram_ahead = nullptr;
+    }
 }

@@ -13,7 +13,6 @@
 #include "ggml-opt.h"
 
 #include <array>
-#include <functional>
 #include <map>
 #include <vector>
 
@@ -160,13 +159,11 @@ struct llama_context {
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
     // returns nullptr only if ret != GGML_STATUS_SUCCESS
-    // after_inputs, if set, runs once the ubatch's inputs are set, before the graph is computed
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret,
-       const std::function<void()> & after_inputs = {});
+                       ggml_status & ret);
 
     // the tokens of the caller's next decode call, for the n-gram lookahead (llama_set_ngram_hint)
     void set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
@@ -383,26 +380,6 @@ private:
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_exl3_runtime> exl3; // host EXL3 experts: their cache and stream (llama-exl3-runtime.h)
 
-    // EXL3 n-gram lookahead (LLAMA_NGRAM_OVERLAP=0 turns it off, LLAMA_NGRAM_OVERLAP_THREADS sets its threads, default
-    // 4): the n-gram table does not fit in RAM next to the host experts, so a prefill ubatch's rows mostly come from
-    // disk. While a prefill ubatch computes, host threads gather the rows of the next one: the next ubatch of the call,
-    // or after the last, the first of the caller's next call (ngram_hint). The n-gram input takes the rows if they are
-    // its own (llama_ubatch::ngram) and gathers them itself otherwise.
-    struct ngram_hint_t {
-        llama_seq_id             seq_id = 0;
-        llama_pos                pos    = -1; // of tokens[0]
-        std::vector<llama_token> tokens;
-        std::vector<llama_token> prev;        // the predecessors of tokens[0], oldest first, LLAMA_TOKEN_NULL if none
-    };
-    ngram_hint_t ngram_hint;
-    std::shared_ptr<const llama_ngram_lookahead> ngram_ahead; // gathered for the ubatch at (ngram_ahead_seq, ngram_ahead_pos)
-    llama_seq_id ngram_ahead_seq = -1;
-    llama_pos    ngram_ahead_pos = -1;
-
-    bool ngram_lookahead_enabled() const;
-    // gathers the rows of tokens [n_tokens], whose predecessors are prev [n_prev], on host threads
-    void ngram_lookahead_launch(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
-                                const llama_token * prev, uint32_t n_prev);
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
