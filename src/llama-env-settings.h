@@ -5,8 +5,9 @@
 // The environment switches of our EXL3 and Flash-Next additions in libllama, read once. Unset variables take the
 // defaults below. Booleans take 0 or 1 and counts a non-negative integer; anything else throws std::invalid_argument.
 struct llama_env_settings {
-    // LLAMA_EXL3_MTP_DEVICE=1: the MTP layers' EXL3 experts in device memory (the trunk experts stay in host memory)
-    bool exl3_mtp_device = false;
+    // LLAMA_EXL3_MTP_DEVICE=0: the MTP layers' EXL3 experts stay in host memory like the trunk experts, for a smaller
+    // VRAM budget; by default they go to the device if they fit (llama-model-exl3.cpp)
+    bool exl3_mtp_device = true;
 
     // LLAMA_EXPERT_STREAM: the smallest batch whose host EXL3 experts stream through the staging buffer
     // (llama-expert-stream.h); 0 turns streaming off

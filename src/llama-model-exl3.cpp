@@ -9,9 +9,47 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+
+// The MTP experts go to the device if what the loader has placed there so far, the MTP blocks and a reserve for the HIP
+// runtime and the smallest compute buffers fit in its free memory. The MTP layers are created last, so only their own
+// tensors are still to come. Otherwise they stay in host memory like the trunk experts, as with LLAMA_EXL3_MTP_DEVICE=0:
+// a device that runs out of memory fails later in ways that do not say so (a kernel load segfaults on HIP).
+static bool exl3_mtp_fits(const llama_model_loader & ml, const llama_hparams & hparams, ggml_backend_dev_t dev) {
+    constexpr size_t reserve = size_t(1024) << 20;
+    size_t placed = 0;
+    for (const auto & [key, ctx] : ml.ctx_map) {
+        if (ggml_backend_buft_is_host(key.buft) || ggml_backend_buft_get_device(key.buft) != dev) {
+            continue;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t; t = ggml_get_next_tensor(ctx.get(), t)) {
+            placed += ggml_backend_buft_get_alloc_size(key.buft, t);
+        }
+    }
+    size_t mtp = 0;
+    for (const auto & [name, w] : ml.weights_map) {
+        int bid = -1;
+        if (sscanf(name.c_str(), "blk.%d.", &bid) == 1 && bid >= (int) hparams.n_layer() && bid < (int) hparams.n_layer_all) {
+            mtp += ggml_nbytes(w.tensor);
+        }
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    const bool fits = placed + mtp + reserve <= free;
+    const auto mib = [](size_t bytes) { return bytes / (1024.0 * 1024.0); };
+    if (fits) {
+        LLAMA_LOG_INFO("%s: the EXL3 MTP experts go to %s: %.0f MiB placed, %.0f MiB of MTP blocks, %.0f MiB free\n",
+            __func__, ggml_backend_dev_name(dev), mib(placed), mib(mtp), mib(free));
+    } else {
+        LLAMA_LOG_WARN("%s: the EXL3 MTP experts stay in host memory: %.0f MiB placed on %s, %.0f MiB of MTP blocks and a "
+            "%.0f MiB reserve do not fit in its %.0f MiB free (LLAMA_EXL3_MTP_DEVICE=0 chooses this without the check)\n",
+            __func__, mib(placed), ggml_backend_dev_name(dev), mib(mtp), mib(reserve), mib(free));
+    }
+    return fits;
+}
 
 // the first device buffer type in list whose device runs an EXL3 projection of this shape, or null
 static ggml_backend_buffer_type_t exl3_device_buft(const buft_list_t * list, int64_t k, int64_t n, int bits_x2, int64_t experts) {
@@ -100,19 +138,24 @@ bool llama_model_base::create_tensor_exl3(llama_model_loader & ml, const LLM_TN_
         }
     }
 
-    // dense banks and, with llama_env_settings::exl3_mtp_device, the MTP experts run on the device; trunk experts stay
-    // in host memory and are copied in when used
-    const bool mtp_experts = llama_get_env_settings().exl3_mtp_device && e > 1 && !(flags & TENSOR_SKIP) &&
+    // dense banks and, if they fit (exl3_mtp_fits), the MTP experts run on the device; trunk experts stay in host memory
+    // and are copied in when used
+    const bool mtp_bank = e > 1 && !(flags & TENSOR_SKIP) &&
         tn.bid >= (int32_t) hparams.n_layer() && tn.bid < (int32_t) hparams.n_layer_all;
     buft_list_t device_list;
-    if (e == 1 || mtp_experts) {
+    if (e == 1 || (mtp_bank && exl3_mtp_device != 0)) {
         const llm_tensor_layer layer = llm_tensor_info_for(tn.tensor).layer;
         const buft_list_t * list = layer == LLM_TENSOR_LAYER_INPUT ? lists.input :
             layer == LLM_TENSOR_LAYER_OUTPUT ? lists.output : lists.layer;
-        if (auto * buft = exl3_device_buft(list, k, n, int(rate), e)) {
+        auto * buft = exl3_device_buft(list, k, n, int(rate), e);
+        if (mtp_bank && exl3_mtp_device < 0) {
+            if (!buft) {
+                throw std::runtime_error("no device supports the resident EXL3 MTP bank: " + tn.str());
+            }
+            exl3_mtp_device = llama_get_env_settings().exl3_mtp_device && exl3_mtp_fits(ml, hparams, ggml_backend_buft_get_device(buft));
+        }
+        if (buft && (!mtp_bank || exl3_mtp_device == 1)) {
             device_list.emplace_back(ggml_backend_buft_get_device(buft), buft);
-        } else if (mtp_experts) {
-            throw std::runtime_error("no device supports the resident EXL3 MTP bank: " + tn.str());
         }
     }
     const int exl3_flags = (flags & ~TENSOR_ALLOW_RESHAPE) | llama_model_loader::TENSOR_EXL3 |

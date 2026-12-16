@@ -867,6 +867,9 @@ struct llama_model {
     int exl3_embd_bits = 0;
     struct ggml_tensor * tok_embd_signs = nullptr;
 
+    // where the EXL3 MTP experts go (create_tensor_exl3): -1 not decided yet, 0 host memory, 1 the device
+    int exl3_mtp_device = -1;
+
     // decodes each unique requested token's row once into out [n_embd, n_tokens]
     void get_embd_rows(const llama_token * tokens, size_t n_tokens, float * out, size_t out_elements) const;
 
