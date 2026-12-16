@@ -30,11 +30,16 @@ llama_exl3_runtime_ptr llama_exl3_runtime::create(
         const llama_cparams & cparams,
         llama_memory_i * memory,
         const std::vector<ggml_backend_t> & backends,
-        const std::vector<ggml_backend_buffer_type_t> & bufts) {
-    if (model.exl3.empty() || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || model.no_alloc()) {
+        const std::vector<ggml_backend_buffer_type_t> & bufts,
+        llama_exl3_runtime * parent) {
+    if (model.exl3.empty() || model.no_alloc()) {
         return nullptr;
     }
     llama_exl3_runtime_ptr rt(new llama_exl3_runtime());
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        rt->parent = parent;
+        return rt;
+    }
     if (cparams.moe_cache_size > 0) {
         rt->cache = llama_moe_cache_exl3_create(model, backends, bufts, cparams.moe_cache_size);
         auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory);
@@ -75,6 +80,9 @@ void llama_exl3_runtime::begin_ubatch(int64_t n_tokens) {
 }
 
 void llama_exl3_runtime::graph_allocated(ggml_backend_sched_t sched, int64_t n_tokens) {
+    if (parent) {
+        parent->shared_graph_allocated(sched);
+    }
     // the compute buffer above the graph's use is lent to the cache
     if (cache && stream) {
         ggml_backend_t gpu = stream->get_backend();
@@ -82,6 +90,21 @@ void llama_exl3_runtime::graph_allocated(ggml_backend_sched_t sched, int64_t n_t
     }
     if (stream) {
         stream->prepare_sources(cache.get(), n_tokens);
+    }
+}
+
+void llama_exl3_runtime::shared_graph_allocated(ggml_backend_sched_t sched) {
+    if (!cache || !stream) {
+        return;
+    }
+    // the draft context has its own backend instance of the cache's device
+    ggml_backend_dev_t dev = ggml_backend_get_device(stream->get_backend());
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(backend) == dev) {
+            cache->fit_compute_shared(ggml_backend_sched_get_buffer(sched, backend),
+                ggml_backend_sched_get_planned_size(sched, backend));
+        }
     }
 }
 

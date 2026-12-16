@@ -92,6 +92,7 @@ public:
     void lend_staging(ggml_backend_buffer_t buffer) override;
     void fit_compute(ggml_backend_buffer_t buffer, size_t planned) override;
     void retire_compute(ggml_backend_buffer_t buffer) override;
+    void fit_compute_shared(ggml_backend_buffer_t buffer, size_t planned) override;
     void attach_kv(llama_kv_cache & kv) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
@@ -917,6 +918,27 @@ void llama_moe_cache_exl3_impl::fit_compute(ggml_backend_buffer_t buffer, size_t
 }
 
 // the compute buffer is about to be replaced: its slots are given back, and the addresses published from it go
+void llama_moe_cache_exl3_impl::fit_compute_shared(ggml_backend_buffer_t buffer, size_t planned) {
+    if (buffer == nullptr || !lending) {
+        return;
+    }
+    // the decode steps' lending starts above their peak plan, which now includes this graph's
+    decode_peak = std::max(decode_peak, planned);
+    const size_t start = GGML_PAD(planned, 256);
+    for (auto & gp : groups) {
+        group & g = *gp;
+        region & r = g.compute;
+        if (r.buffer != buffer) {
+            continue;
+        }
+        const size_t end = r.offset + r.bytes;
+        const int32_t count = end > start ? (int32_t) ((end - std::max(start, r.offset))/g.stride) : 0;
+        if (count < r.count) {
+            set_count(g, r, count);
+        }
+    }
+}
+
 void llama_moe_cache_exl3_impl::retire_compute(ggml_backend_buffer_t buffer) {
     bool retired = false;
     for (auto & g : groups) {

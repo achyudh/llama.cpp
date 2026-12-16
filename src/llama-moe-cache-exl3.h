@@ -69,6 +69,9 @@ public:
     virtual void fit_compute(ggml_backend_buffer_t buffer, size_t planned) = 0;
     // - the compute buffer is about to be replaced (the scheduler's buffer replacement callback)
     virtual void retire_compute(ggml_backend_buffer_t buffer) = 0;
+    // - a graph of another context allocated in the same compute buffer (a draft context) plans to use this much of it,
+    //   before it runs: the slots below that are given back, and no later step lends them; never lends more
+    virtual void fit_compute_shared(ggml_backend_buffer_t buffer, size_t planned) = 0;
     // - the attention KV rows past the cells in use, for as long as the cache lives (once, after both are made)
     virtual void attach_kv(llama_kv_cache & kv) = 0;
 

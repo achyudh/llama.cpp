@@ -26,14 +26,16 @@ class llama_moe_cache_exl3;
 // - graph (llm_graph_params::exl3): build_lookup in build_moe_ffn, build_mm_id for the experts it gave slots
 class llama_exl3_runtime {
 public:
-    // nullptr for a context without host EXL3 experts to manage: a model without EXL3 weights, a draft context (no
-    // host-resident trunk layers) or a model that is not allocated
+    // nullptr for a model without EXL3 weights or one that is not allocated. A draft context gets no cache or stream: it
+    // copies the experts its graphs read from host memory (the MTP experts with LLAMA_EXL3_MTP_DEVICE=0), and keeps the
+    // compute buffer the cache of parent (the runtime of the context it drafts for) lends out of its graphs' way
     static std::unique_ptr<llama_exl3_runtime> create(
             const llama_model & model,
             const llama_cparams & cparams,
             llama_memory_i * memory,
             const std::vector<ggml_backend_t> & backends,
-            const std::vector<ggml_backend_buffer_type_t> & bufts);
+            const std::vector<ggml_backend_buffer_type_t> & bufts,
+            llama_exl3_runtime * parent);
 
     ~llama_exl3_runtime();
 
@@ -62,6 +64,11 @@ public:
 
 private:
     llama_exl3_runtime() = default;
+
+    // a graph of a draft context was allocated by sched, which may share the compute buffer the cache lends from
+    void shared_graph_allocated(ggml_backend_sched_t sched);
+
+    llama_exl3_runtime * parent = nullptr;
 
     // declared in this order so that the stream, which reads cache slots, is freed first
     std::unique_ptr<llama_moe_cache_exl3> cache;

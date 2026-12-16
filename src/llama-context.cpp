@@ -660,7 +660,8 @@ llama_context::llama_context(
 
         if (!model.exl3.empty()) {
             // EXL3 experts have their own runtime; upstream's MoE cache stays off
-            exl3 = llama_exl3_runtime::create(model, cparams, memory.get(), backend_ptrs, backend_buft);
+            exl3 = llama_exl3_runtime::create(model, cparams, memory.get(), backend_ptrs, backend_buft,
+                ctx_parent ? ctx_parent->exl3.get() : nullptr);
         } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
