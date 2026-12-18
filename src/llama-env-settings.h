@@ -34,6 +34,11 @@ struct llama_env_settings {
     // of mapped host memory
     bool indexer_host_raw = true;
 
+    // LLAMA_ATTN_CHUNK: a ubatch of more rows attends in chunks of this many rows, each over the K/V cells a ubatch
+    // ending at its last row would see, so that the attention of a large prefill ubatch matches that of ubatches of
+    // this size (the QSA layers of qwen4exp); 0 attends over the whole ubatch at once
+    int64_t attn_chunk = 4096;
+
     // LLAMA_NGRAM_OVERLAP=0: the n-gram rows of a prefill ubatch are gathered when its input is set, not ahead of it on
     // host threads while the previous ubatch computes
     bool ngram_overlap = true;

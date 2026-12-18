@@ -41,6 +41,7 @@ const llama_env_settings & llama_get_env_settings() {
         s.moe_cache_kv_lend     = env_flag ("LLAMA_MOE_CACHE_KV_LEND",     s.moe_cache_kv_lend);
         s.hc_q8                 = env_flag ("LLAMA_HC_Q8",                 s.hc_q8);
         s.indexer_host_raw      = env_flag ("LLAMA_INDEXER_HOST_RAW",      s.indexer_host_raw);
+        s.attn_chunk            = env_count("LLAMA_ATTN_CHUNK",            s.attn_chunk);
         s.ngram_overlap         = env_flag ("LLAMA_NGRAM_OVERLAP",         s.ngram_overlap);
         s.ngram_overlap_threads = env_count("LLAMA_NGRAM_OVERLAP_THREADS", s.ngram_overlap_threads, 1);
         return s;

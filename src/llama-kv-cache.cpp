@@ -1385,6 +1385,33 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+uint32_t llama_kv_cache::get_n_kv_prefix(const slot_info & sinfo, uint32_t n_rows) const {
+    const uint32_t n_pad = 256;
+
+    uint32_t result = 0;
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const auto & cells = v_cells[sinfo.strm[s]];
+
+        std::vector<bool> later(cells.size(), false);
+        for (size_t i = n_rows; i < sinfo.idxs[s].size(); ++i) {
+            later[sinfo.idxs[s][i]] = true;
+        }
+
+        uint32_t end = 0;
+        for (uint32_t j = cells.used_max_p1(); j > 0; --j) {
+            if (!cells.is_empty(j - 1) && !later[j - 1]) {
+                end = j;
+                break;
+            }
+        }
+
+        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(end, n_pad))), result);
+    }
+
+    return result;
+}
+
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     if (ubatch.n_seqs_unq == 1) {
         return 1;
@@ -3273,6 +3300,10 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_prefix(uint32_t n_rows) const {
+    return kv->get_n_kv_prefix(sinfos[i_cur], n_rows);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

@@ -196,6 +196,8 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    // get_n_kv of a ubatch made of the first n_rows rows of the one placed by sinfo: without the cells of its later rows
+    uint32_t get_n_kv_prefix(const slot_info & sinfo, uint32_t n_rows) const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -445,6 +447,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_prefix(uint32_t n_rows) const; // see llama_kv_cache::get_n_kv_prefix
 
     ggml_type type_k() const;
     ggml_type type_v() const;

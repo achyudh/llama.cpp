@@ -959,6 +959,7 @@ public:
         }
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
+        res &= chunk_n_kv        == attn_chunks(mctx, params.ubatch);
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
 
@@ -1002,6 +1003,22 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+
+    // the n_kv of each LLAMA_ATTN_CHUNK rows of a larger ubatch (build_attn_qsa), empty if it attends at once
+    std::vector<uint32_t> chunk_n_kv;
+
+    static std::vector<uint32_t> attn_chunks(const llama_memory_hybrid_idx_context * mctx, const llama_ubatch & ubatch) {
+        const uint32_t chunk = (uint32_t) llama_get_env_settings().attn_chunk;
+        const auto * attn = mctx->get_attn();
+        std::vector<uint32_t> res;
+        if (chunk == 0 || attn == nullptr || ubatch.n_tokens <= chunk || ubatch.n_seqs_unq != 1) {
+            return res;
+        }
+        for (uint32_t end = chunk; end - chunk < ubatch.n_tokens; end += chunk) {
+            res.push_back(attn->get_n_kv_prefix(std::min(end, ubatch.n_tokens)));
+        }
+        return res;
+    }
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, bool store_only) {
@@ -1037,6 +1054,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    if (!store_only) {
+        inp->chunk_n_kv = llm_graph_input_kpool::attn_chunks(mctx_hyb, ubatch);
+    }
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1355,6 +1375,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel,
         ggml_tensor *             sel_rows,
         int64_t                   n_sel,
+        const std::vector<uint32_t> & chunk_n_kv,
         float                     kq_scale,
         int                       il) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
@@ -1414,7 +1435,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
-        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        if (!chunk_n_kv.empty() && sel->type == GGML_TYPE_I32 && n_stream == 1) {
+            // each chunk of rows over the cells a ubatch ending at its last row would see: the K/V views and the
+            // sparse/dense choice of the attention then match those of ubatches of the chunk's size, and every listed
+            // cell (a position at or before the row's) is in the view
+            const int64_t n_tokens = q->ne[2];
+            const int64_t chunk    = llama_get_env_settings().attn_chunk;
+            for (size_t c = 0; c < chunk_n_kv.size(); ++c) {
+                const int64_t i0 = (int64_t) c*chunk, rows = std::min(chunk, n_tokens - i0);
+                const int64_t n_kv_c = chunk_n_kv[c];
+                ggml_tensor * q_c   = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], rows, q->nb[1], q->nb[2], i0*q->nb[2]);
+                ggml_tensor * k_c   = ggml_view_4d(ctx0, k, k->ne[0], k->ne[1], n_kv_c, 1, k->nb[1], k->nb[2], k->nb[3], 0);
+                ggml_tensor * v_c   = ggml_view_4d(ctx0, v, v->ne[0], v->ne[1], n_kv_c, 1, v->nb[1], v->nb[2], v->nb[3], 0);
+                ggml_tensor * sel_c = ggml_view_4d(ctx0, sel, sel->ne[0], rows, 1, 1, sel->nb[1], sel->nb[2], sel->nb[3], i0*sel->nb[1]);
+                ggml_tensor * out_c = build_attn_mha(q_c, k_c, v_c, sel_c, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+                cur = cur ? ggml_concat(ctx0, cur, out_c, 1) : out_c;
+            }
+        } else {
+            cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        }
     }
     cb(cur, "kqv_out", il);
 
@@ -1518,7 +1557,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, inp_kpool->chunk_n_kv, kq_scale, il);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

@@ -3283,6 +3283,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                     ggml_tensor * sel_rows,
                         int64_t   n_sel,
+         const std::vector<uint32_t> & chunk_n_kv,
                           float   kq_scale,
                             int   il);
 
