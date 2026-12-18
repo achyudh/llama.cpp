@@ -3,6 +3,7 @@
 #pragma once
 
 #include "moe-hc.cuh"
+#include "mul-mat-wmma.cuh"
 #include "sigmoid-mul-add.cuh"
 
 // The EXL3 projection that reads node p as its only use, directly or through one reshape, with only views and no-ops
@@ -104,6 +105,94 @@ static bool ggml_cuda_mul_mat_takes_mmvf(ggml_backend_cuda_context & ctx, const 
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
     return !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc) &&
         ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false);
+}
+
+// whether ggml_cuda_mul_mat(ctx, src0, src1, dst) runs the matmul as ggml_cuda_mul_mat_wmma (its checks before, in order)
+static bool ggml_cuda_mul_mat_takes_wmma(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (ggml_cuda_is_hc_q8_0_weight(src0)) {
+        if (src1->ne[1] <= 5) {
+            return false; // the HC mat-vec kernels
+        }
+        // runs as its F16 weights would (ggml_cuda_mul_mat)
+        const ggml_tensor w = ggml_cuda_hc_q8_0_as_f16(src0, nullptr);
+        return ggml_cuda_mul_mat_takes_wmma(ctx, &w, src1, dst);
+    }
+    if (ggml_cuda_op_mul_mat_use_fwht(dst) || ggml_get_src_scale(dst, 0) || ggml_get_src_scale(dst, 1)) {
+        return false;
+    }
+    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+        && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
+    if (bad_padding_clear || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src0->ne[1] == 1) {
+        return false;
+    }
+    const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const bool mmvf = !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc) &&
+        ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3]);
+    return !mmvf && ggml_cuda_should_use_mul_mat_wmma(src0, src1, dst, cc);
+}
+
+// The hyper-connection mix of qwen4exp at WMMA widths (GGML_CUDA_MUL_MAT_WMMA_MIN_ROWS rows or more):
+//   xn    = RMS_NORM(sum) * w                     the combine kernel writes sum and xn (hc_post_rms_norm, moe_hc)
+//   lo    = SILU(MUL_MAT(w_down, xn) / hc)        and the inject projection MUL_MAT(w_inject, xn)
+//   mixed = dsv4_hc_pre(xn, MUL_MAT(w_up, lo))    gated
+// The up projection runs with dsv4_hc_pre in its epilogue, so the gate is never written (ggml_cuda_try_fuse_hc_mix),
+// bit-identical: the epilogue repeats dsv4_hc_pre's expressions.
+
+// the up projection of a mix at i and the gated dsv4_hc_pre that reads it (through at most one view) at pre
+static bool ggml_cuda_match_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int & pre_idx) {
+    const ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1 ||
+            !ctx.stream_context().concurrent_events.empty()) {
+        return false;
+    }
+    const ggml_tensor * gate = mm;
+    pre_idx = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 4; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_DSV4_HC_PRE) {
+            pre_idx = t->src[1] == gate ? j : -1;
+            break;
+        }
+        if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+        if (t->src[0] == mm && gate == mm && t->data == mm->data && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                ggml_node_get_use_count(cgraph, j) == 1) {
+            gate = t;
+        }
+    }
+    if (pre_idx < 0) {
+        return false;
+    }
+    const ggml_tensor * pre = cgraph->nodes[pre_idx];
+    const ggml_tensor * x   = pre->src[0];
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * lo  = mm->src[1];
+    const int64_t n = w->ne[1], n_embd = n / 4, rows = lo->ne[1];
+    if (ggml_get_op_params_i32(pre, 1) == 0 || pre->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 ||
+            n % 128 != 0 || rows < GGML_CUDA_MUL_MAT_WMMA_MIN_ROWS || rows > INT_MAX / 4 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(pre) || !ggml_is_contiguous(lo) ||
+            x->ne[0] != n_embd || x->ne[1] != 4 || x->ne[2] != rows || x->ne[3] != 1 ||
+            gate->ne[0] != n_embd || gate->ne[1] != 4 || gate->ne[2] != rows || gate->ne[3] != 1 ||
+            pre->ne[0] != n_embd || pre->ne[1] != rows || pre->ne[2] != 1 || pre->ne[3] != 1 ||
+            !ggml_cuda_mul_mat_takes_wmma(ctx, w, lo, mm)) {
+        return false;
+    }
+    // the mixed rows may take the memory of lo, dead after the matmul in graph order: the kernel then writes them
+    // elsewhere first (ggml_cuda_hc_mix_wmma)
+    return !ggml_cuda_tensors_overlap(pre, x) && !ggml_cuda_tensors_overlap(pre, w);
+}
+
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    int pre_idx;
+    if (!ggml_cuda_match_hc_mix(ctx, cgraph, i, pre_idx)) {
+        return 0;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i];
+    ggml_tensor *       pre = cgraph->nodes[pre_idx];
+    ggml_cuda_hc_mix_wmma(ctx, mm->src[0], mm->src[1], pre->src[0], pre, ggml_get_op_params_f32(pre, 0));
+    return pre_idx - i;
 }
 
 // The down projection of a Flash-Next hyper-connection mix, MUL_MAT(w_down, x) -> SCALE -> UNARY(SILU), and the inject
@@ -490,6 +579,9 @@ static int ggml_cuda_try_fuse_rdna4_matmul(ggml_backend_cuda_context * cuda_ctx,
     }
 
     if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_hc_mix(*cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (int n = ggml_cuda_try_fuse_hc_down_inject(*cuda_ctx, cgraph, i)) {
             return n;
         }

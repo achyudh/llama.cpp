@@ -77,6 +77,21 @@ constexpr int GROUP_M = 8; // row blocks per launch-order group
 static_assert(BN == 128, "the epilogue rotates one 128-column group per block");
 }
 
+// Modes of gemm_f16_wmma_tile for the hyper-connection mix of qwen4exp (hc = 4 streams of n_embd; fusion-rdna4.cuh):
+//   HC_MIX: the up projection of the mix fused with dsv4_hc_pre (gated): column block cb holds features
+//           s * n_embd + cb * 32 + 0..31 of the 4 streams s, and the epilogue writes the mixed row
+//           mixed[row][i] = mix_scale * sum_s xn[row][s * n_embd + i] * sigmoid(gate[row][s * n_embd + i]) in place of
+//           the gate
+enum { GEMM_WMMA_PLAIN, GEMM_WMMA_HC_MIX };
+
+struct gemm_wmma_hc_args {
+    const float * xn    = nullptr;
+    float * mixed       = nullptr;
+    int64_t mixed_nb1   = 0; // floats per mixed row
+    float mix_scale     = 1.0f;
+    int n_embd          = 0;
+};
+
 #ifdef GGML_CUDA_GEMM_WMMA
 // two X stages during the K loop, then one wave row of the output tile at a time for the rotation
 template<int BM>
@@ -160,16 +175,63 @@ static __device__ __forceinline__ void gemm_wmma_epilogue(char * smem,
     }
 }
 
+// The HC_MIX epilogue of a BM x 128 tile of gates (column block cb): stages 32 rows at a time in LDS, then a lane per
+// output column sums the 4 streams in dsv4_hc_pre's order and with its expressions, so the mixed row is bit-identical.
+template<int BM, int NT = gemm_wmma::THREADS>
+static __device__ __forceinline__ void gemm_wmma_epilogue_hc_mix(char * smem,
+                                                                 gemm_wmma_float8 (&acc)[BM / (NT / 32 / gemm_wmma::WAVES_N) / 16][gemm_wmma::WN / 16],
+                                                                 const gemm_wmma_hc_args & hc, int m, int row0, int cb) {
+    using namespace gemm_wmma;
+    constexpr int WM = BM / (NT / 32 / WAVES_N);
+    float * ys = (float *) smem;
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int wm = warp / WAVES_N, wn = warp % WAVES_N;
+    const int i0 = cb * 32 + lane;
+    for (int part = 0; part < BM / YROWS && row0 + part * YROWS < m; ++part) {
+        const int pwm = part / (WM / YROWS), ih = part % (WM / YROWS);
+        if (wm == pwm) {
+#pragma unroll
+            for (int i = 0; i < WM / 16; ++i) {
+                if (i / (YROWS / 16) != ih) { continue; }
+#pragma unroll
+                for (int j = 0; j < WN / 16; ++j) {
+#pragma unroll
+                    for (int v = 0; v < 8; ++v) {
+                        ys[((i % (YROWS / 16)) * 16 + 8 * (lane / 16) + v) * LDY + wn * WN + j * 16 + lane % 16] = acc[i][j][v];
+                    }
+                }
+            }
+        }
+        gemm_wmma_lds_barrier();
+        for (int r = warp; r < YROWS; r += NT / 32) {
+            const int row = row0 + part * YROWS + r;
+            if (row >= m) { continue; }
+            float sum = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int64_t f = (int64_t(row) * 4 + s) * hc.n_embd + i0;
+                const float xv = hc.xn[f];
+                const float wv = 1.0f / (1.0f + expf(-ys[r * LDY + s * 32 + lane]));
+                sum += xv * wv;
+            }
+            hc.mixed[int64_t(row) * hc.mixed_nb1 + i0] = hc.mix_scale * sum;
+        }
+        gemm_wmma_lds_barrier();
+    }
+}
+
 // One output tile, rows row0.. (of m) and columns col0.. (of n_cb blocks); vb staggers its K order.
-template<int BM, bool rotate, typename TX>
+template<int BM, bool rotate, typename TX, int MODE = GEMM_WMMA_PLAIN>
 static __device__ __forceinline__ void gemm_f16_wmma_tile(char * smem, const TX * __restrict__ x, const half * __restrict__ w,
                                                           const half * __restrict__ svh, float * __restrict__ dst, int m,
-                                                          int n, int k, int n0, int row0, int col0, int n_cb, int vb) {
+                                                          int n, int k, int n0, int row0, int col0, int n_cb, int vb,
+                                                          const gemm_wmma_hc_args & hc = {}) {
     using namespace gemm_wmma;
     constexpr int WM = BM / (THREADS / 32 / WAVES_N);
     constexpr int A_PIECES = BM * BK / 8 / THREADS; // and of X
     constexpr int STAGE = (BM + BN) * LDK;          // halves per LDS stage
     static_assert(WM % YROWS == 0, "an epilogue phase covers part of one wave row");
+    static_assert(MODE == GEMM_WMMA_PLAIN || (!rotate && sizeof(TX) == 4), "the hyper-connection modes take FP32 X");
     _Float16 * stages = (_Float16 *) smem;
 
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
@@ -197,12 +259,15 @@ static __device__ __forceinline__ void gemm_f16_wmma_tile(char * smem, const TX 
 #pragma unroll
     for (int p = 0; p < B_PIECES; ++p) {
         const int idx = tid + p * THREADS, r = idx / (BK / 8), c = (idx % (BK / 8)) * 8;
-        wo[p] = (uint32_t(col0 + r) * k + c) * 2;
+        // HC_MIX: tile row r is feature r % 32 of the column block's 32 in stream r / 32
+        const int col = MODE == GEMM_WMMA_HC_MIX ? (r / 32) * hc.n_embd + (col0 / BN) * 32 + r % 32 : col0 + r;
+        wo[p] = (uint32_t(col) * k + c) * 2;
     }
 
     gemm_wmma_half8 ra[A_PIECES], rb[B_PIECES];
     gemm_wmma_float8 raf[A_PIECES]; // FP32 X, converted when stored
     const int kstart = (vb % 32) * 128 % k;
+
 
 // staggered K: tile vb runs k from (vb % 32) * 128 and wraps, so blocks with different vb do not read the same
 // addresses (and memory channels) in lockstep; only the accumulation order changes
@@ -264,7 +329,11 @@ static __device__ __forceinline__ void gemm_f16_wmma_tile(char * smem, const TX 
 #undef GW_LOAD
 #undef GW_KP
 
-    gemm_wmma_epilogue<BM, false, rotate>(smem, acc, svh, dst, nullptr, m, n, n0, row0, col0);
+    if constexpr (MODE == GEMM_WMMA_HC_MIX) {
+        gemm_wmma_epilogue_hc_mix<BM>(smem, acc, hc, m, row0, col0 / BN);
+    } else {
+        gemm_wmma_epilogue<BM, false, rotate>(smem, acc, svh, dst, nullptr, m, n, n0, row0, col0);
+    }
 }
 #endif // GGML_CUDA_GEMM_WMMA
 
@@ -378,6 +447,25 @@ static __global__ void gemm_f16_wmma_dtv(const half * __restrict__ x, const half
     gemm_f16_wmma_dtv_tile<BM>(smem, x, w, svh, dst, m, n, k, n0, row_block * BM, col_block * BN, n_cb, row_block);
 #else
     GGML_UNUSED_VARS(x, w, svh, dst, m, n, k, n0);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// gemm_f16_wmma for FP32 X in a hyper-connection mode (GEMM_WMMA_HC_MIX), same block order
+template<int BM, int MODE>
+__launch_bounds__(gemm_wmma::THREADS)
+static __global__ void gemm_f16_wmma_hc(const float * __restrict__ x, const half * __restrict__ w, float * __restrict__ dst,
+                                        int m, int n, int k, const gemm_wmma_hc_args hc) {
+#ifdef GGML_CUDA_GEMM_WMMA
+    using namespace gemm_wmma;
+    __shared__ __attribute__((aligned(16))) char smem[gemm_wmma_smem<BM>()];
+    const int n_rb = (m + BM - 1) / BM, n_cb = gridDim.x / n_rb;
+    const int group = blockIdx.x / (GROUP_M * n_cb), first = group * GROUP_M, size = min(n_rb - first, GROUP_M);
+    const int row_block = first + (blockIdx.x % (GROUP_M * n_cb)) % size, col_block = (blockIdx.x % (GROUP_M * n_cb)) / size;
+    gemm_f16_wmma_tile<BM, false, float, MODE>(smem, x, w, nullptr, dst, m, n, k, 0, row_block * BM, col_block * BN, n_cb,
+                                               row_block, hc);
+#else
+    GGML_UNUSED_VARS(x, w, dst, m, n, k, hc);
     NO_DEVICE_CODE;
 #endif
 }

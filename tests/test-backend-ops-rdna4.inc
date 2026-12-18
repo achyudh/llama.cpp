@@ -56,6 +56,108 @@ struct test_hc_down_inject : public test_case {
     }
 };
 
+// A Flash-Next hyper-connection mix at prefill widths: [the combine hc_post ->] RMS_NORM -> MUL (xn), the down projection
+// with its scale and SiLU, the up projection into the gated dsv4_hc_pre, and the inject projection. On RDNA4 the up
+// projection runs with dsv4_hc_pre in its epilogue.
+struct test_hc_mix : public test_case {
+    const ggml_type type_w;
+    const int64_t n_tokens;
+    const bool combine;
+
+    std::vector<ggml_tensor *> checked;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type_w, n_tokens, combine);
+    }
+
+    test_hc_mix(ggml_type type_w, int64_t n_tokens, bool combine) : type_w(type_w), n_tokens(n_tokens), combine(combine) {}
+
+    // seeded by name, so that runs (and builds) can be compared bit for bit
+    static void init_seeded(ggml_tensor * t, float lo, float hi) {
+        std::mt19937 rng(std::hash<std::string>{}(ggml_get_name(t)));
+        std::uniform_real_distribution<float> dist(lo, hi);
+        std::vector<float> f(ggml_nelements(t));
+        for (float & v : f) { v = dist(rng); }
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, f.data(), 0, ggml_nbytes(t));
+            return;
+        }
+        std::vector<uint8_t> q(ggml_nbytes(t));
+        ggml_quantize_chunk(t->type, f.data(), q.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+        ggml_backend_tensor_set(t, q.data(), 0, q.size());
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (ggml_is_view_op(t->op) || t->op != GGML_OP_NONE) { continue; }
+            // projections small enough that the SiLU and the sigmoid gate are not saturated
+            if (name == "w_down" || name == "w_inject") {
+                init_seeded(t, -0.02f, 0.02f);
+            } else if (name == "w_up") {
+                init_seeded(t, -0.2f, 0.2f);
+            } else if (name == "post") {
+                init_seeded(t, 0.0f, 2.0f);
+            } else {
+                init_seeded(t, -1.0f, 1.0f);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_embd = 2560, hc = 4;
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(residual, "residual");
+        ggml_tensor * sum = residual;
+        if (combine) {
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+            ggml_set_name(x, "x");
+            ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_set_name(post, "post");
+            sum = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
+            ggml_set_name(sum, "sum");
+        }
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, n_embd * hc, n_tokens);
+
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, type_w, n_embd * hc, 320);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * lo = ggml_silu(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f / hc));
+        ggml_set_name(lo, "lo");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type_w, 320, n_embd * hc);
+        ggml_set_name(w_up, "w_up");
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / hc);
+        ggml_set_name(mixed, "mixed");
+        ggml_tensor * w_inject = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_embd * hc, hc);
+        ggml_set_name(w_inject, "w_inject");
+        ggml_tensor * inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_inject, xn), 1.0f / hc);
+        ggml_set_name(inject, "inject");
+
+        ggml_tensor * out = ggml_concat(ctx, mixed, inject, 0);
+        ggml_set_name(out, "out");
+        checked = { lo, mixed, inject };
+        if (combine) {
+            checked.push_back(sum);
+        }
+        return out;
+    }
+};
+
 // ADD(other, MUL(x, SIGMOID(g))) with one g per row: the gate of a shared expert added to the routed output
 struct test_sigmoid_mul_add : public test_case {
     const int64_t ncols;
@@ -547,6 +649,14 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
     for (ggml_type type_down : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t n_tokens : {1, 2, 3, 4, 5, 6}) {
             test_cases.emplace_back(new test_hc_down_inject(type_down, 4, n_tokens));
+        }
+    }
+
+    for (ggml_type type_w : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t n_tokens : {128, 200}) {
+            for (bool combine : {true, false}) {
+                test_cases.emplace_back(new test_hc_mix(type_w, n_tokens, combine));
+            }
         }
     }
 
