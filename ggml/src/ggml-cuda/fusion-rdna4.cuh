@@ -57,14 +57,34 @@ static int ggml_cuda_exl3_sigmoid_gate_consumer(const ggml_cgraph * cgraph, int 
 
 static void ggml_cuda_mark_exl3_f16_experts(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
 
+// the EXL3 projections whose input transform takes a SwiGLU or a sigmoid gate: above 8 rows
+static bool ggml_cuda_exl3_gate_rows(const ggml_tensor * mm) {
+    return mm->src[4] ? mm->ne[2] > 8 : ggml_nrows(mm) > 8;
+}
+
+// A fusion below matched the graph, but the memory layout of its tensors (an overlap, an alignment) sends the nodes to
+// their unfused kernels, which round differently: the output then depends on the allocation and the node order.
+// GGML_CUDA_FUSION_STRICT=1 (the default in debug builds) aborts here, so that such a change shows in validation runs.
+static int ggml_cuda_fusion_layout_fallback(const char * fusion, const ggml_tensor * node, const char * reason,
+                                            const ggml_tensor * a = nullptr, const ggml_tensor * b = nullptr) {
+    if (ggml_cuda_get_env_settings().fusion_strict) {
+        GGML_ABORT("%s fusion at %s (%s) runs unfused: %s%s%s%s%s", fusion, node->name, ggml_op_desc(node), reason,
+                   a ? " " : "", a ? a->name : "", b ? " / " : "", b ? b->name : "");
+    }
+    return 0;
+}
+
 // SwiGLU -> EXL3 projection above 8 rows: the projection's input transform computes the SwiGLU
 static int ggml_cuda_try_fuse_exl3_swiglu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
     const int j = ggml_cuda_exl3_swiglu_consumer(cgraph, i);
-    if (j < 0 || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, &j, 1)) {
+    if (j < 0) {
         return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, &j, 1)) {
+        return ggml_cuda_exl3_gate_rows(cgraph->nodes[j]) ? ggml_cuda_fusion_layout_fallback("EXL3 SwiGLU", cgraph->nodes[i], "memory ranges") : 0;
     }
     ggml_cuda_mark_exl3_f16_experts(cuda_ctx, cgraph, j);
     if (ggml_cuda_op_mul_mat_exl3_swiglu(*cuda_ctx, cgraph->nodes[j], cgraph->nodes[i])) {
@@ -80,8 +100,11 @@ static int ggml_cuda_try_fuse_exl3_sigmoid_gate(ggml_backend_cuda_context * cuda
         return 0;
     }
     const int j = ggml_cuda_exl3_sigmoid_gate_consumer(cgraph, i);
-    if (j < 0 || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, &j, 1)) {
+    if (j < 0) {
         return 0;
+    }
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, j - i + 1, &j, 1)) {
+        return ggml_cuda_exl3_gate_rows(cgraph->nodes[j]) ? ggml_cuda_fusion_layout_fallback("EXL3 sigmoid gate", cgraph->nodes[i], "memory ranges") : 0;
     }
     return ggml_cuda_op_mul_mat_exl3_sigmoid_gate(*cuda_ctx, cgraph->nodes[j], cgraph->nodes[i], cgraph->nodes[i + 1]) ? j - i : 0;
 }
@@ -179,9 +202,7 @@ static bool ggml_cuda_match_hc_mix(ggml_backend_cuda_context & ctx, const ggml_c
             !ggml_cuda_mul_mat_takes_wmma(ctx, w, lo, mm)) {
         return false;
     }
-    // the mixed rows may take the memory of lo, dead after the matmul in graph order: the kernel then writes them
-    // elsewhere first (ggml_cuda_hc_mix_wmma)
-    return !ggml_cuda_tensors_overlap(pre, x) && !ggml_cuda_tensors_overlap(pre, w);
+    return true;
 }
 
 static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -191,6 +212,11 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context & ctx, const ggml
     }
     const ggml_tensor * mm  = cgraph->nodes[i];
     ggml_tensor *       pre = cgraph->nodes[pre_idx];
+    // the mixed rows may take the memory of lo, dead after the matmul in graph order: the kernel then writes them
+    // elsewhere first (ggml_cuda_hc_mix_wmma)
+    if (ggml_cuda_tensors_overlap(pre, pre->src[0]) || ggml_cuda_tensors_overlap(pre, mm->src[0])) {
+        return ggml_cuda_fusion_layout_fallback("HC mix", mm, "the mixed rows overlap an input");
+    }
     ggml_cuda_hc_mix_wmma(ctx, mm->src[0], mm->src[1], pre->src[0], pre, ggml_get_op_params_f32(pre, 0));
     return pre_idx - i;
 }
@@ -233,7 +259,7 @@ static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context & ctx, co
         return 0;
     }
     if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, outputs, 2)) {
-        return 0;
+        return ggml_cuda_fusion_layout_fallback("HC down + inject", down, "memory ranges");
     }
     float factor, bias;
     memcpy(&factor, (const float *) scale->op_params + 0, sizeof(float));
@@ -454,7 +480,7 @@ static int ggml_cuda_try_fuse_hc_post_rms_norm(ggml_backend_cuda_context * cuda_
         post     = scale_in ? scale_in->src[0] : sig->src[0];
     }
     for (const ggml_tensor * t : { x, residual, post, weight, (const ggml_tensor *) sum, rms, (const ggml_tensor *) mul }) {
-        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_cuda_is_aligned(t, 16)) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
             return 0;
         }
     }
@@ -468,19 +494,19 @@ static int ggml_cuda_try_fuse_hc_post_rms_norm(ggml_backend_cuda_context * cuda_
             weight->ne[0] != ncols || weight->ne[1] != hc || weight->ne[2] != 1 || weight->ne[3] != 1) {
         return 0;
     }
-    // only the residual may alias an output, exactly; x, post and the weight are read by several blocks
-    if ((sum->data != residual->data && ggml_cuda_tensors_overlap(sum, residual)) ||
-            (mul->data != residual->data && ggml_cuda_tensors_overlap(mul, residual)) || ggml_cuda_tensors_overlap(sum, mul)) {
-        return 0;
-    }
-    for (const ggml_tensor * t : { x, post, weight }) {
-        if (ggml_cuda_tensors_overlap(sum, t) || ggml_cuda_tensors_overlap(mul, t)) {
-            return 0;
-        }
-    }
     const float eps = ggml_get_op_params_f32(rms, 0);
     if (!(eps >= 0.0f)) {
         return 0;
+    }
+    for (const ggml_tensor * t : { x, residual, post, weight, (const ggml_tensor *) sum, rms, (const ggml_tensor *) mul }) {
+        if (!ggml_cuda_is_aligned(t, 16)) {
+            return ggml_cuda_fusion_layout_fallback("hc_post + RMS norm", sum, "not 16-byte aligned:", t);
+        }
+    }
+    // an output on an input's memory goes through a copy (ggml_cuda_op_hc_post_rms_norm); the two outputs are both
+    // live after the chain, so they never overlap in a valid allocation
+    if (ggml_cuda_tensors_overlap(sum, mul)) {
+        return ggml_cuda_fusion_layout_fallback("hc_post + RMS norm", sum, "overlap:", sum, mul);
     }
     ggml_cuda_op_hc_post_rms_norm(*cuda_ctx, x, residual, post, weight, sum, mul, eps, n_gate > 0, gate_in, gate_out);
     return n_gate + 2;
@@ -570,10 +596,14 @@ static int ggml_cuda_try_fuse_rdna4_matmul(ggml_backend_cuda_context * cuda_ctx,
             const int outputs[] = { i, next };
             const ggml_op ops[] = { GGML_OP_MUL_MAT_EXL3, GGML_OP_MUL_MAT_EXL3 };
             if (ggml_can_fuse_subgraph_ext(cgraph, outputs, 2, ops, outputs, 2) &&
-                    !ggml_cuda_tensors_overlap(node, cgraph->nodes[next]) &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, next - i + 1, outputs, 2) &&
-                    ggml_cuda_op_exl3_pair(*cuda_ctx, node, cgraph->nodes[next])) {
-                return next - i;
+                    node->src[1]->data == cgraph->nodes[next]->src[1]->data) {
+                if (ggml_cuda_tensors_overlap(node, cgraph->nodes[next]) ||
+                        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, next - i + 1, outputs, 2)) {
+                    return ggml_cuda_fusion_layout_fallback("EXL3 pair", node, "overlap or memory ranges");
+                }
+                if (ggml_cuda_op_exl3_pair(*cuda_ctx, node, cgraph->nodes[next])) {
+                    return next - i;
+                }
             }
         }
     }
@@ -615,7 +645,10 @@ static int ggml_cuda_try_fuse_moe_hc(ggml_backend_cuda_context * cuda_ctx, ggml_
     if (ggml_cuda_hc_post_fusion_enabled(cuda_ctx->device) && cuda_ctx->stream_context().concurrent_events.empty()) {
         ggml_cuda_moe_hc_args args;
         const int n_fused = ggml_cuda_match_moe_hc(cgraph, i, match, args);
-        if (n_fused > 0 && ggml_cuda_moe_hc_memory_ok(args)) {
+        if (n_fused > 0) {
+            if (!ggml_cuda_moe_hc_memory_ok(args)) {
+                return ggml_cuda_fusion_layout_fallback("MoE reduction + hc_post", args.sum, "type, alignment or overlap");
+            }
             ggml_cuda_op_moe_hc(*cuda_ctx, args);
             return n_fused;
         }
@@ -645,7 +678,7 @@ static void ggml_cuda_rdna4_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_gr
             continue;
         }
         const ggml_tensor * mm = cgraph->nodes[j];
-        if (mm->src[4] ? mm->ne[2] <= 8 : ggml_nrows(mm) <= 8) {
+        if (!ggml_cuda_exl3_gate_rows(mm)) {
             continue;
         }
         // the SwiGLU's gate and up, or the sigmoid's input and the MUL's other operand

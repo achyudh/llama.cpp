@@ -15,6 +15,15 @@ struct ggml_cuda_env_settings {
     // about n_kv per query, the sparse kernel about n_kv_max
     int64_t fattn_sparse_min_kv = 12288;
 
+    // GGML_CUDA_FUSION_STRICT=1 (the default in debug builds): abort when one of our fusions matched but the memory
+    // layout of its tensors (an overlap or an alignment) sends the nodes to their unfused kernels, which round
+    // differently, so that a change to the allocation or the node order cannot change the output unnoticed
+#ifdef NDEBUG
+    bool fusion_strict = false;
+#else
+    bool fusion_strict = true;
+#endif
+
     // GGML_CUDA_GDN_MMA=0: the scalar gated delta net recurrence in place of the chunked WMMA kernels on RDNA4
     bool gdn_mma = true;
 

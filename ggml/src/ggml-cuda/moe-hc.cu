@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "fusion.cuh"
 #include "moe-hc.cuh"
 
 #include <cstdint>
@@ -141,12 +142,21 @@ void ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, const ggml_t
     const int64_t rows  = sum->ne[1] * sum->ne[2];
     GGML_ASSERT(ggml_cuda_hc_post_rms_norm_supported(ncols) && rows <= INT_MAX);
 
+    // An output on memory of an input other than its exact residual alias: the input is dead after this node in graph
+    // order, so the allocator may reuse it, but other blocks still read it. Such an output goes to a pool copy first.
+    auto clashes = [&](const ggml_tensor * out) {
+        return (out->data != residual->data && ggml_cuda_tensors_overlap(out, residual)) || ggml_cuda_tensors_overlap(out, x) ||
+            ggml_cuda_tensors_overlap(out, post) || ggml_cuda_tensors_overlap(out, weight);
+    };
+    const bool stage_sum = clashes(sum), stage_dst = clashes(dst);
+    ggml_cuda_pool_alloc<float> sum_copy(ctx.pool()), dst_copy(ctx.pool());
+
     const float4 * xd = (const float4 *) x->data;
     const float4 * rd = (const float4 *) residual->data;
     const float *  pd = (const float *) post->data;
     const float4 * wd = (const float4 *) weight->data;
-    float4 *       sd = (float4 *) sum->data;
-    float4 *       dd = (float4 *) dst->data;
+    float4 *       sd = (float4 *) (stage_sum ? sum_copy.alloc(ggml_nelements(sum)) : sum->data);
+    float4 *       dd = (float4 *) (stage_dst ? dst_copy.alloc(ggml_nelements(dst)) : dst->data);
     cudaStream_t   stream = ctx.stream();
     if (ncols == 2560) {
         auto kernel = gated ? hc_post_rms_norm_f32<2560, true> : hc_post_rms_norm_f32<2560, false>;
@@ -156,4 +166,10 @@ void ggml_cuda_op_hc_post_rms_norm(ggml_backend_cuda_context & ctx, const ggml_t
         kernel<<<rows, 2048 / 4, 0, stream>>>(xd, rd, pd, wd, sd, dd, hc, eps, gate_in, gate_out);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (stage_sum) {
+        CUDA_CHECK(cudaMemcpyAsync(sum->data, sd, ggml_nbytes(sum), cudaMemcpyDeviceToDevice, stream));
+    }
+    if (stage_dst) {
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, dd, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, stream));
+    }
 }
