@@ -725,9 +725,13 @@ static int ggml_cuda_moe_hc_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx,
         ggml_cuda_moe_hc_args args;
         const int n_fused = ggml_cuda_match_moe_hc(cgraph, i, match, args);
         if (n_fused > 0) {
-            // the kernel reads its inputs until it writes the last output
+            // the kernel reads its inputs until it writes the last output. For the experts the dep holds the last product
+            // experts * [expert_scale *] weights, which the kernel does not compute, so that the allocator can put the
+            // products in place over the experts (their only reader) rather than give them memory of their own
+            // ([n_embd, n_expert_used, n_tokens], 1.6 GB at 16k rows); holding them holds the experts' memory
             ggml_tensor * until = cgraph->nodes[i + n_fused];
-            for (const ggml_tensor * t : { args.experts, args.expert_scale, args.weights, args.shared,
+            const ggml_tensor * products = cgraph->nodes[i + (match.expert_scale ? 1 : 0)];
+            for (const ggml_tensor * t : { products, args.expert_scale, args.weights, args.shared,
                                            args.post, args.norm_weight }) {
                 if (t) { params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), until); }
             }

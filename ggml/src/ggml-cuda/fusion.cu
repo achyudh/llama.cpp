@@ -2689,7 +2689,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             i = ggml_cuda_moe_hc_add_alloc_deps(cuda_ctx, cgraph, i, match, params);
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+            // the fused reduction reads the experts, not the products: holding the last product holds the experts' memory
+            // once the allocator puts the products in place over them, instead of the products taking memory of their own
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i + (match.expert_scale ? 1 : 0)], match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
             if (match.expert_scale != nullptr) {
                 params->add_alloc_dep(
