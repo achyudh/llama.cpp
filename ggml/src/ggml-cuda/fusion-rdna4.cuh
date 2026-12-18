@@ -69,7 +69,7 @@ static int ggml_cuda_try_fuse_exl3_swiglu(ggml_backend_cuda_context * cuda_ctx, 
     if (ggml_cuda_op_mul_mat_exl3_swiglu(*cuda_ctx, cgraph->nodes[j], cgraph->nodes[i])) {
         return j - i;
     }
-    cuda_ctx->exl3_f16_out.erase(cgraph->nodes[j]);
+    cuda_ctx->rdna4.exl3_f16_out.erase(cgraph->nodes[j]);
     return 0;
 }
 
@@ -421,7 +421,7 @@ static void ggml_cuda_mark_exl3_f16_experts(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_moe_hc_args args;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, c, match) && match.experts == mm &&
                 ggml_cuda_match_moe_hc(cgraph, c, match, args) > 0 && ggml_cuda_moe_hc_memory_ok(args)) {
-            cuda_ctx->exl3_f16_out.insert(mm);
+            cuda_ctx->rdna4.exl3_f16_out.insert(mm);
         }
         return;
     }
@@ -432,14 +432,14 @@ static int ggml_cuda_try_fuse_f16_experts(ggml_backend_cuda_context * cuda_ctx, 
     const ggml_tensor * node = cgraph->nodes[i];
     const ggml_tensor * f16 = nullptr;
     for (const ggml_tensor * src : { node->src[0], node->src[1] }) {
-        if (src && cuda_ctx->exl3_f16_out.count(src)) {
+        if (src && cuda_ctx->rdna4.exl3_f16_out.count(src)) {
             f16 = src;
         }
     }
     if (!f16) {
         return 0;
     }
-    cuda_ctx->exl3_f16_out.erase(f16);
+    cuda_ctx->rdna4.exl3_f16_out.erase(f16);
     ggml_cuda_moe_weighted_reduction_match match;
     ggml_cuda_moe_hc_args args;
     int n_fused = 0;
@@ -456,7 +456,7 @@ static int ggml_cuda_try_fuse_f16_experts(ggml_backend_cuda_context * cuda_ctx, 
 
 // first: the FP16 outputs of routed EXL3 projections for moe_hc
 static int ggml_cuda_try_fuse_rdna4_first(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (!cuda_ctx->exl3_f16_out.empty()) {
+    if (!cuda_ctx->rdna4.exl3_f16_out.empty()) {
         if (int n = ggml_cuda_try_fuse_f16_experts(cuda_ctx, cgraph, i)) {
             return n;
         }

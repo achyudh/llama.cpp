@@ -2,12 +2,12 @@
 
 #include "common.cuh"
 #include "graph-levels.cuh"
+#include "rdna4-context.cuh"
 
 #include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -186,8 +186,7 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
-    // routed EXL3 outputs written as FP16 for the fused MoE reduction that reads them (GGML_CUDA_EXL3_F16_EXPERTS)
-    std::unordered_set<const ggml_tensor *> exl3_f16_out;
+    ggml_cuda_rdna4_context rdna4;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

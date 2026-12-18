@@ -986,7 +986,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     int4 * tiles = (int4 *) (ws.get() + o_tiles);
 
     // the fused MoE reduction after it reads FP16 (ggml_cuda_mark_exl3_f16_experts)
-    const bool half_out = ctx.exl3_f16_out.count(dst) != 0;
+    const bool half_out = ctx.rdna4.exl3_f16_out.count(dst) != 0;
     exl3_route_hist<<<n_blocks, EXL3_ROUTE_BLOCK, experts * sizeof(int32_t), stream>>>(ids, ws.get(), (uint32_t *) dst->data,
                                                                                          assignments, experts, n, half_out);
     exl3_route_plan<BM><<<1, EXL3_ROUTE_THREADS, 0, stream>>>(ws.get(), n_blocks, ws.get() + o_offset, ws.get() + o_tile0,
