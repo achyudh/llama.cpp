@@ -15,6 +15,10 @@ struct ggml_cuda_env_settings {
     // about n_kv per query, the sparse kernel about n_kv_max
     int64_t fattn_sparse_min_kv = 12288;
 
+    // GGML_CUDA_FATTN_TILED=0: a block per sparse prefill row (fs_attend_heads) in place of tiles of 4 rows over the
+    // union of their cell lists with WMMA (fs_attend_tiled; changes logits: FP16 Q, K, V and P as in dense attention)
+    bool fattn_tiled = true;
+
     // GGML_CUDA_FUSION_STRICT=1 (the default in debug builds): abort when one of our fusions matched but the memory
     // layout of its tensors (an overlap or an alignment) sends the nodes to their unfused kernels, which round
     // differently, so that a change to the allocation or the node order cannot change the output unnoticed

@@ -382,14 +382,15 @@ struct test_moe_hc : public test_moe_reduce {
 // flash attention over cell lists (ggml_flash_attn_ext_set_cells) instead of a mask
 struct test_flash_attn_ext_cells : public test_flash_attn_ext {
     const int64_t n_list;
+    const bool correlated; // rows in groups of 16 share a base list and redraw a quarter of it (prefill lists of a model)
 
     test_flash_attn_ext_cells(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
-            ggml_type type_K, ggml_type type_V, int64_t n_list)
+            ggml_type type_K, ggml_type type_V, int64_t n_list, bool correlated = false)
         : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, false, false, 0.0f, 0.0f, GGML_PREC_F32, type_K, type_V,
-                              {0, 1, 2, 3}, true, false, n_list), n_list(n_list) {}
+                              {0, 1, 2, 3}, true, false, n_list), n_list(n_list), correlated(correlated) {}
 
     std::string vars() override {
-        return test_flash_attn_ext::vars() + ",cells=1";
+        return test_flash_attn_ext::vars() + ",cells=1" + (correlated ? ",correlated=1" : "");
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -407,12 +408,22 @@ struct test_flash_attn_ext_cells : public test_flash_attn_ext {
         std::mt19937 gen(0x5A18);
         std::vector<int32_t> order(kv);
         std::vector<int32_t> data(ggml_nelements(t), -1);
+        std::vector<int32_t> base(kv);
         for (int64_t row = 0; row < ggml_nrows(t); ++row) {
-            for (int64_t i = 0; i < kv; ++i) {
-                order[i] = i;
-            }
-            std::shuffle(order.begin(), order.end(), gen);
             const int64_t count = std::max<int64_t>(1, std::min(kv, n_list) - row % 17);
+            if (!correlated || row % 16 == 0) {
+                for (int64_t i = 0; i < kv; ++i) {
+                    base[i] = i;
+                }
+                std::shuffle(base.begin(), base.end(), gen);
+            }
+            order = base;
+            if (correlated) {
+                // swap a quarter of the first count cells for cells past them
+                for (int64_t i = 0; i < count && count < kv; i += 4) {
+                    std::swap(order[i], order[count + gen() % (kv - count)]);
+                }
+            }
             std::sort(order.begin(), order.begin() + count);
             std::copy(order.begin(), order.begin() + count, data.begin() + row*n_list);
         }
@@ -687,6 +698,8 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 320, rows, 10240, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 10240, rows, 320, {1, 1}, {1, 1}));
     }
+    // prefill: sparse attention over cell lists (Flash-Next: 24 heads, 2 KV heads, ~2050 cells a row) at 16k
+    test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 1}, 16384, 4096, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2051, true));
     // prefill: routed gate/up and down over 512 experts, 10 per token
     for (int rows : {512, 4096, 8192, 16384}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 640, 2560, 512, 10, 1));

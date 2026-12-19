@@ -35,6 +35,7 @@ const ggml_cuda_env_settings & ggml_cuda_get_env_settings() {
         s.exl3_f16_experts    = env_flag ("GGML_CUDA_EXL3_F16_EXPERTS",    s.exl3_f16_experts);
         s.fattn_sparse        = env_flag ("GGML_CUDA_FATTN_SPARSE",        s.fattn_sparse);
         s.fattn_sparse_min_kv = env_count("GGML_CUDA_FATTN_SPARSE_MIN_KV", s.fattn_sparse_min_kv);
+        s.fattn_tiled         = env_flag ("GGML_CUDA_FATTN_TILED",         s.fattn_tiled);
         s.fusion_strict       = env_flag ("GGML_CUDA_FUSION_STRICT",       s.fusion_strict);
         s.gdn_mma             = env_flag ("GGML_CUDA_GDN_MMA",             s.gdn_mma);
         s.graph_levels        = env_flag ("GGML_HIP_GRAPH_LEVELS",         s.graph_levels);
