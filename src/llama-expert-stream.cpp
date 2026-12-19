@@ -297,7 +297,9 @@ void llama_expert_stream::set_borrowed(bool value) {
             s.uploaded = false;
         }
     }
-    current_layer = current_group = -1;
+    current_layer = -1;
+    current_groups.clear();
+    current_reader = nullptr;
     borrowed = value;
 }
 
@@ -309,7 +311,8 @@ ggml_tensor * llama_expert_stream::alias(ggml_backend_t backend, const ggml_tens
     return it == index.end() ? nullptr : staged[it->second.layer][it->second.index];
 }
 
-bool llama_expert_stream::copy(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t n_tokens) {
+bool llama_expert_stream::copy(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t n_tokens,
+                               const ggml_tensor * reader) {
     if (backend != this->backend || n_tokens < min_tokens) {
         return false;
     }
@@ -319,24 +322,27 @@ bool llama_expert_stream::copy(ggml_backend_t backend, const ggml_tensor * w, gg
     }
     const entry & e = it->second;
     GGML_ASSERT(!borrowed);
-    acquire(e.layer, e.group);
+    acquire(e.layer, e.group, reader);
     if (dst->data != staged[e.layer][e.index]->data) {
         ggml_backend_tensor_copy_async(backend, backend, staged[e.layer][e.index], dst);
     }
     return true;
 }
 
-void llama_expert_stream::acquire(int il, int group) {
-    if (il == current_layer && group == current_group) {
+void llama_expert_stream::acquire(int il, int group, const ggml_tensor * reader) {
+    if (il == current_layer && std::find(current_groups.begin(), current_groups.end(), group) != current_groups.end()) {
         return;
     }
     std::unique_lock<std::mutex> lock(mutex);
-    if (current_layer >= 0) {
-        // everything that reads the previous group has been queued: its slot takes its next layer
-        const int s = slot_of(current_layer, current_group);
-        if (!slots[s].queued) {
-            request(s, next_layer(current_layer, group_slots[current_group]));
+    if (current_layer >= 0 && (reader != current_reader || il != current_layer)) {
+        // everything that reads the previous node's groups has been queued: their slots take their next layers
+        for (const int g : current_groups) {
+            const int s = slot_of(current_layer, g);
+            if (!slots[s].queued) {
+                request(s, next_layer(current_layer, group_slots[g]));
+            }
         }
+        current_groups.clear();
     }
     const int s = slot_of(il, group);
     if (slots[s].layer != il) {
@@ -357,7 +363,8 @@ void llama_expert_stream::acquire(int il, int group) {
     lock.unlock();
     ggml_backend_event_wait(backend, slots[s].staged);
     current_layer = il;
-    current_group = group;
+    current_groups.push_back(group);
+    current_reader = reader;
 }
 
 void llama_expert_stream::request(int s, int il) {

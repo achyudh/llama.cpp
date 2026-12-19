@@ -1264,6 +1264,10 @@ struct llm_graph_context {
               ggml_tensor * ids,
               ggml_tensor * slots) const;
 
+    // a MoE layer's routed EXL3 gate and up above 8 rows as one paired op, gate and up then its planes (no change if
+    // they do not qualify)
+    void build_exl3_pair(ggml_tensor *& gate, ggml_tensor *& up, int il) const;
+
     // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;
 

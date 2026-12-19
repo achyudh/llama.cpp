@@ -253,6 +253,7 @@ struct test_dsv4_hc_post_norm : public test_dsv4_hc {
 
 // ggml/src/ggml-exl3.h
 extern "C" bool ggml_exl3_set_swiglu(ggml_tensor * op, ggml_tensor * gate, ggml_tensor * up);
+extern "C" ggml_tensor * ggml_mul_mat_exl3_pair(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b);
 
 struct test_mul_mat_exl3 : public test_case {
     const int bits_x2;
@@ -330,6 +331,32 @@ struct test_mul_mat_exl3 : public test_case {
             }
             ggml_backend_tensor_set(ids, data.data(), 0, ggml_nbytes(ids));
         }
+    }
+};
+
+// a MoE layer's routed gate and up projections of one input and routing as one paired op (ggml_mul_mat_exl3_pair)
+struct test_mul_mat_exl3_routed_pair : public test_mul_mat_exl3 {
+    test_mul_mat_exl3_routed_pair(int bits_x2, int rows, int n, int k, int experts, int used)
+        : test_mul_mat_exl3(bits_x2, rows, true, n, k, experts, used, 1) {}
+
+    std::string vars() override { return test_mul_mat_exl3::vars() + ",pair=1"; }
+
+    uint64_t op_flops(ggml_tensor * t) override { return 2 * test_mul_mat_exl3::op_flops(t); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, rows);
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, rows);
+        ggml_set_name(ids, "exl3_test_ids");
+        ggml_tensor * out[2];
+        for (auto & o : out) {
+            auto * p = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, (int64_t) (k / 16) * (n / 16) * 8 * bits_x2, 1, experts);
+            auto * su = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, experts);
+            auto * sv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, experts);
+            o = ggml_mul_mat_exl3(ctx, p, su, sv, x, ids, bits_x2);
+        }
+        auto * pair = ggml_mul_mat_exl3_pair(ctx, out[0], out[1]);
+        GGML_ASSERT(pair);
+        return pair;
     }
 };
 
@@ -578,6 +605,14 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
     // a MoE cache bank as the routed bank: thousands of slots (the routing plan's threads take several experts each)
     test_cases.emplace_back(new test_mul_mat_exl3(8, 16, true, 256, 128, 3000, 10, 1));
     test_cases.emplace_back(new test_mul_mat_exl3(8, 300, true, 256, 128, 3000, 10, 10));
+    // routed up and gate as one op: rates staged in registers and in LDS, 2 chunks of rotated rows (7000 assignments),
+    // a 128-column-group input (k 256) and thousands of slots
+    for (int bits_x2 : {7, 8, 12}) {
+        test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(bits_x2, 33, 640, 2560, 32, 10));
+    }
+    test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 700, 640, 2560, 64, 10));
+    test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(16, 300, 256, 128, 16, 4));
+    test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 300, 256, 128, 3000, 10));
 
     for (int64_t nrows : {1, 5, 8, 9}) {
         test_cases.emplace_back(new test_sigmoid_mul_add(2560, nrows));
@@ -704,6 +739,10 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
     for (int rows : {512, 4096, 8192, 16384}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 640, 2560, 512, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 2560, 640, 512, 10, 10));
+    }
+    // prefill: routed gate and up as one paired op
+    for (int rows : {512, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, rows, 640, 2560, 512, 10));
     }
     // prefill: the routed down projection and the dense FFN's down projection (6144 -> 2560) of a SwiGLU
     for (int rows : {512, 4096}) {

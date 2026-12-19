@@ -9,16 +9,19 @@
 #include "llama-model.h"
 #include "llama-moe-cache-exl3.h"
 
+#include "ggml-exl3.h"
+
 #include <algorithm>
 #include <stdexcept>
 
 namespace {
 
-// a node that reads the expert tensor t: the bank or one of the scales of an EXL3 projection, or the bank of a
-// MUL_MAT_ID; its selected experts are src[4] and src[2]
+// a node that reads the expert tensor t: the bank or one of the scales of an EXL3 projection (or of the second bank of
+// a pair), or the bank of a MUL_MAT_ID; its selected experts are src[4] and src[2]
 bool reads_experts(const ggml_tensor * node, const ggml_tensor * t) {
     if (node->op == GGML_OP_MUL_MAT_EXL3) {
-        return node->src[0] == t || node->src[2] == t || node->src[3] == t;
+        return node->src[0] == t || node->src[2] == t || node->src[3] == t ||
+            (ggml_exl3_is_pair(node) && (node->src[7] == t || node->src[8] == t || node->src[9] == t));
     }
     return node->op == GGML_OP_MUL_MAT_ID && node->src[0] == t;
 }
@@ -151,7 +154,7 @@ bool llama_exl3_runtime::copy(ggml_backend_sched_t sched, ggml_backend_t backend
     }
 
     // wide batches: the whole tensor, streamed in while the previous layer computed
-    if (stream && stream->copy(backend, src, dst, ids->ne[1])) {
+    if (stream && stream->copy(backend, src, dst, ids->ne[1], node)) {
         return true;
     }
 

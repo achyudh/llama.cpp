@@ -30,10 +30,11 @@ public:
     // the staged tensor that the scheduler's copy of w can alias for a batch of n_tokens, or nullptr
     ggml_tensor * alias(ggml_backend_t backend, const ggml_tensor * w, int64_t n_tokens) const;
 
-    // makes dst, the scheduler's copy of the host expert tensor w on backend, hold w for a batch of n_tokens: waits for
-    // the upload of w's group, and copies it unless dst aliases the staged tensor
-    // false if w is not streamed, the backend differs or the batch is too small
-    bool copy(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t n_tokens);
+    // makes dst, the scheduler's copy of the host expert tensor w on backend, hold w for a batch of n_tokens read by the
+    // node reader: waits for the upload of w's group, and copies it unless dst aliases the staged tensor. A group's slot
+    // is released when another node (or layer) takes a group, so a node that reads two groups (a routed EXL3 pair) holds
+    // both. false if w is not streamed, the backend differs or the batch is too small
+    bool copy(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t n_tokens, const ggml_tensor * reader);
 
     size_t staging_size() const { return staging_bytes; }
 
@@ -62,7 +63,7 @@ private:
 
     int  slot_of(int il, int group) const;
     int  next_layer(int il, int steps) const;
-    void acquire(int il, int group);
+    void acquire(int il, int group, const ggml_tensor * reader);
     void request(int s, int il); // with the mutex held
     void run();
     void release();
@@ -99,7 +100,9 @@ private:
     std::unordered_map<const ggml_tensor *, entry> index;
 
     // main thread only
-    int current_layer = -1, current_group = -1; // the group the compute stream was last made to wait for
+    int current_layer = -1;                    // the layer of the groups the compute stream was last made to wait for,
+    std::vector<int> current_groups;           // those groups,
+    const ggml_tensor * current_reader = nullptr; // and the node that reads them
     bool borrowed = false;
 
     // shared with the copy thread

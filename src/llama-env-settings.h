@@ -9,6 +9,10 @@ struct llama_env_settings {
     // VRAM budget; by default they go to the device if they fit (llama-model-exl3.cpp)
     bool exl3_mtp_device = true;
 
+    // LLAMA_EXL3_ROUTED_PAIR=0: a MoE layer's routed EXL3 gate and up above 8 rows stay two ops instead of one paired op
+    // (ggml_mul_mat_exl3_pair: one routing, one input read for both rotations, one GEMM launch per chunk; same logits)
+    bool exl3_routed_pair = true;
+
     // LLAMA_EXPERT_STREAM: the smallest batch whose host EXL3 experts stream through the staging buffer
     // (llama-expert-stream.h); 0 turns streaming off
     int64_t expert_stream = 512;

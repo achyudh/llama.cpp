@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include "llama-env-settings.h"
 #include "llama-exl3-runtime.h"
 #include "llama-model.h"
 
@@ -76,4 +77,22 @@ ggml_tensor * llm_graph_context::build_exl3_mm_id(
         throw std::runtime_error("invalid EXL3 expert graph");
     }
     return res;
+}
+
+// The scheduler splits the graph at each node's expert copies, so gate and up reach the backend together only as one
+// node holding both banks (ggml_mul_mat_exl3_pair). Without slot tables only, as the routed GEMM above 8 rows runs it.
+void llm_graph_context::build_exl3_pair(ggml_tensor *& gate, ggml_tensor *& up, int il) const {
+    if (!llama_get_env_settings().exl3_routed_pair || gate->op != GGML_OP_MUL_MAT_EXL3 || up->op != GGML_OP_MUL_MAT_EXL3 ||
+            gate->ne[2] <= 8) {
+        return;
+    }
+    ggml_tensor * pair = ggml_mul_mat_exl3_pair(ctx0, gate, up);
+    if (!pair) {
+        return;
+    }
+    cb(pair, "ffn_moe_gate_up", il);
+    gate = ggml_view_3d(ctx0, pair, pair->ne[0], pair->ne[1], pair->ne[2], pair->nb[1], pair->nb[2], 0);
+    up   = ggml_view_3d(ctx0, pair, pair->ne[0], pair->ne[1], pair->ne[2], pair->nb[1], pair->nb[2], pair->nb[3]);
+    cb(gate, "ffn_moe_gate", il);
+    cb(up, "ffn_moe_up", il);
 }

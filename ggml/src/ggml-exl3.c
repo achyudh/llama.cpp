@@ -384,9 +384,21 @@ static bool ggml_exl3_readthrough_rate(int bits_x2) {
     return bits_x2 == 7 || bits_x2 == 8 || bits_x2 == 10 || bits_x2 == 12 || bits_x2 == 14 || bits_x2 == 16;
 }
 
+bool ggml_exl3_is_pair(const struct ggml_tensor * op) {
+    return op && op->op == GGML_OP_MUL_MAT_EXL3 && ggml_get_op_params_i32(op, 2) == 1;
+}
+
 bool ggml_exl3_op_supported(const struct ggml_tensor * op) {
+    // a pair (ggml_mul_mat_exl3_pair): src[7..9] a second bank of the first's shape and rate, routed, no slot tables
+    const bool pair = ggml_exl3_is_pair(op);
+    if (pair && (!op->src[4] || op->src[5] || op->src[6] || !op->src[7] || !op->src[8] || !op->src[9] ||
+            !ggml_exl3_bank_valid(op->src[7], op->src[8], op->src[9], ggml_get_op_params_i32(op, 0)) ||
+            !ggml_are_same_shape(op->src[7], op->src[0]) || !ggml_are_same_shape(op->src[8], op->src[2]) ||
+            !ggml_are_same_shape(op->src[9], op->src[3]))) {
+        return false;
+    }
     // src[7]: the up input of a SwiGLU input, gate in src[1] (ggml_exl3_set_swiglu)
-    if (op && op->src[7] && (!op->src[1] || !op->src[4] || op->ne[2] <= 8 || op->src[7]->type != GGML_TYPE_F32 ||
+    if (op && !pair && op->src[7] && (!op->src[1] || !op->src[4] || op->ne[2] <= 8 || op->src[7]->type != GGML_TYPE_F32 ||
             op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op->src[7]) ||
             !ggml_are_same_shape(op->src[1], op->src[7]))) {
         return false;
@@ -407,7 +419,31 @@ bool ggml_exl3_op_supported(const struct ggml_tensor * op) {
         (ggml_get_op_params_i32(op, 1) == 0 || ggml_get_op_params_i32(op, 1) == 1) && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
         ggml_exl3_inputs_valid(op->src[0], op->src[2], op->src[3], op->src[1], op->src[4], ggml_get_op_params_i32(op, 0)) &&
         op->ne[0] == op->src[3]->ne[0] && op->ne[1] == (op->src[4] ? op->src[4]->ne[0] : op->src[1]->ne[1]) &&
-        op->ne[2] == (op->src[4] ? op->src[4]->ne[1] : 1) && op->ne[3] == 1;
+        op->ne[2] == (op->src[4] ? op->src[4]->ne[1] : 1) && op->ne[3] == (pair ? 2 : 1);
+}
+
+struct ggml_tensor * ggml_mul_mat_exl3_pair(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b) {
+    if (!ctx || !ggml_exl3_op_supported(a) || !ggml_exl3_op_supported(b) || ggml_exl3_is_pair(a) || ggml_exl3_is_pair(b) ||
+            !a->src[4] || a->src[1] != b->src[1] || a->src[4] != b->src[4] ||
+            a->src[5] || b->src[5] || a->src[6] || b->src[6] || a->src[7] || b->src[7] || !ggml_are_same_shape(a, b) ||
+            !ggml_are_same_shape(a->src[0], b->src[0]) || !ggml_are_same_shape(a->src[2], b->src[2]) ||
+            !ggml_are_same_shape(a->src[3], b->src[3]) || ggml_get_op_params_i32(a, 0) != ggml_get_op_params_i32(b, 0) ||
+            ggml_get_op_params_i32(a, 1) != ggml_get_op_params_i32(b, 1)) {
+        return NULL;
+    }
+    const int64_t ne[4] = {a->ne[0], a->ne[1], a->ne[2], 2};
+    struct ggml_tensor * out = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+    out->op = GGML_OP_MUL_MAT_EXL3;
+    for (int i = 0; i < 5; ++i) {
+        out->src[i] = a->src[i];
+    }
+    out->src[7] = b->src[0];
+    out->src[8] = b->src[2];
+    out->src[9] = b->src[3];
+    ggml_set_op_params_i32(out, 0, ggml_get_op_params_i32(a, 0));
+    ggml_set_op_params_i32(out, 1, ggml_get_op_params_i32(a, 1));
+    ggml_set_op_params_i32(out, 2, 1);
+    return out;
 }
 
 bool ggml_exl3_set_swiglu(struct ggml_tensor * op, struct ggml_tensor * gate, struct ggml_tensor * up) {
@@ -452,6 +488,19 @@ bool ggml_exl3_set_readthrough(struct ggml_tensor * op, struct ggml_tensor * des
 bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
     if (!ggml_exl3_op_supported(op) || op->src[6] || ith < 0 || nth <= 0 || ith >= nth) {
         return false;
+    }
+    if (ggml_exl3_is_pair(op)) {
+        // the two projections into the output's planes
+        struct ggml_tensor first = *op, second = *op;
+        first.ne[3] = second.ne[3] = 1;
+        ggml_set_op_params_i32(&first, 2, 0);
+        ggml_set_op_params_i32(&second, 2, 0);
+        second.src[0] = op->src[7];
+        second.src[2] = op->src[8];
+        second.src[3] = op->src[9];
+        second.data = op->data ? (char *) op->data + op->nb[3] : NULL;
+        first.src[7] = first.src[8] = first.src[9] = second.src[7] = second.src[8] = second.src[9] = NULL;
+        return ggml_exl3_compute_forward_part(&first, ith, nth) && ggml_exl3_compute_forward_part(&second, ith, nth);
     }
     if (ggml_is_empty(op)) {
         return true;

@@ -34,6 +34,7 @@ const llama_env_settings & llama_get_env_settings() {
     static const llama_env_settings settings = [] {
         llama_env_settings s;
         s.exl3_mtp_device       = env_flag ("LLAMA_EXL3_MTP_DEVICE",       s.exl3_mtp_device);
+        s.exl3_routed_pair      = env_flag ("LLAMA_EXL3_ROUTED_PAIR",      s.exl3_routed_pair);
         s.expert_stream         = env_count("LLAMA_EXPERT_STREAM",         s.expert_stream);
         s.expert_stream_reuse   = env_flag ("LLAMA_EXPERT_STREAM_REUSE",   s.expert_stream_reuse);
         s.moe_cache_exl3        = env_flag ("LLAMA_MOE_CACHE_EXL3",        s.moe_cache_exl3);

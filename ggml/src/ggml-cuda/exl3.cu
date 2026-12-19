@@ -51,6 +51,10 @@ bool ggml_cuda_supports_exl3(const ggml_tensor * op, int cc) {
     }
     const int bits = ggml_get_op_params_i32(op, 0);
     const int64_t rows = op->src[4] ? op->ne[2] : op->ne[1];
+    // a pair (ggml_mul_mat_exl3_pair) runs on the routed GEMM path only
+    if (ggml_exl3_is_pair(op) && rows <= 8) {
+        return false;
+    }
     const int64_t assignments = op->ne[1] * op->ne[2];
     const int64_t k = op->src[2]->ne[0], n = op->ne[0];
     // Widths cover the 248320-column vocabulary head with int column indices.
@@ -188,6 +192,46 @@ static __global__ void exl3_routed_input(ggml_cuda_exl3_args a, const ggml_cuda_
     for (int row = blockIdx.y * R + threadIdx.x / 32; row < rows; row += gridDim.y * R) {
 #pragma unroll
         for (int g = 0; g < G; ++g) { exl3_transform_row<half, true>(a, row, perm[row], blockIdx.x * G + g); }
+    }
+}
+
+// exl3_routed_input for a routed pair of one input and routing (ggml_cuda_op_exl3_routed_pair): each input element is
+// read once for both rotations, which repeat exl3_transform_row's expressions, into rows of a.xh and b.xh.
+static __device__ __forceinline__ void exl3_input_row_pair(const ggml_cuda_exl3_args & a, const ggml_cuda_exl3_args & b, int row,
+                                                           int assignment, int column_tile) {
+    int ea = exl3_expert(a, assignment), eb = ea;
+    const bool valid = ea >= 0 && ea < a.experts;
+    const auto ba = exl3_bank(a, ea);
+    const auto bb = exl3_bank(b, eb);
+    const int width = a.k;
+    const int lane = threadIdx.x % 32;
+    const int base = column_tile * 128;
+    const int xrow = (assignment / a.used) * a.input_slots + (assignment % a.used) % a.input_slots;
+    float va[4], vb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = base + j * 32 + lane;
+        const float x = a.x[size_t(xrow) * width + col];
+        va[j] = !valid ? NAN : x * __half2float(ba.suh[size_t(ea) * width + col]);
+        vb[j] = !valid ? NAN : x * __half2float(bb.suh[size_t(eb) * width + col]);
+    }
+    ggml_cuda_hadamard128(va, lane);
+    ggml_cuda_hadamard128(vb, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = base + j * 32 + lane;
+        ((half *) a.xh)[size_t(row) * width + col] = (half) (va[j] * 0.08838834764831844f);
+        ((half *) b.xh)[size_t(row) * width + col] = (half) (vb[j] * 0.08838834764831844f);
+    }
+}
+
+template<int R, int G>
+static __global__ void exl3_routed_input_pair(ggml_cuda_exl3_args a, ggml_cuda_exl3_args b, const ggml_cuda_routed_chunk * chunk) {
+    const int rows = chunk->rows;
+    const int32_t * perm = a.perm + chunk->row0;
+    for (int row = blockIdx.y * R + threadIdx.x / 32; row < rows; row += gridDim.y * R) {
+#pragma unroll
+        for (int g = 0; g < G; ++g) { exl3_input_row_pair(a, b, row, perm[row], blockIdx.x * G + g); }
     }
 }
 
@@ -601,8 +645,8 @@ void ggml_cuda_exl3_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mode mo
 // runs and plans the tiles and chunks; place puts each assignment at its expert's offset plus the expert's rows in
 // earlier blocks plus its rank in its block.
 
-static __global__ void exl3_route_hist(const int32_t * ids, int32_t * block_count, uint32_t * dst, int assignments,
-                                       int experts, int n, bool half_out) {
+static __global__ void exl3_route_hist(const int32_t * ids, int32_t * block_count, uint32_t * dst, uint32_t * dst2,
+                                       int assignments, int experts, int n, bool half_out) {
     extern __shared__ int32_t hist[];
     for (int e = threadIdx.x; e < experts; e += blockDim.x) {
         hist[e] = 0;
@@ -614,12 +658,16 @@ static __global__ void exl3_route_hist(const int32_t * ids, int32_t * block_coun
         if (e >= 0 && e < experts) {
             atomicAdd(&hist[e], 1);
         } else {
-            // rows of out-of-range experts are not computed and read NaN, like the other paths
+            // rows of out-of-range experts are not computed and read NaN, like the other paths (dst2: the second
+            // output of a routed pair, F32)
             for (int c = 0; c < n; ++c) {
                 if (half_out) {
                     ((uint16_t *) dst)[size_t(i) * n + c] = 0xffffu;
                 } else {
                     dst[size_t(i) * n + c] = 0xffffffffu;
+                }
+                if (dst2) {
+                    dst2[size_t(i) * n + c] = 0xffffffffu;
                 }
             }
         }
@@ -946,6 +994,41 @@ static __global__ void exl3_routed_gemm_decode(const half * __restrict__ xh, con
 #endif
 }
 
+// exl3_routed_gemm_decode for a routed pair (ggml_cuda_op_exl3_routed_pair): block b computes column block b % (n / BN)
+// of bank b / (n / BN) % 2 for the chunk's tiles b / (2n / BN), ...; each tile keeps the K order (vb) it has alone.
+template<int bits_x2, int BM, int NT>
+__launch_bounds__(NT)
+static __global__ void exl3_routed_gemm_decode_pair(ggml_cuda_exl3_args a, ggml_cuda_exl3_args b, const int4 * __restrict__ tiles,
+                                                    const ggml_cuda_routed_chunk * __restrict__ chunk, bool cache_order) {
+#ifdef GGML_CUDA_GEMM_WMMA
+    using namespace gemm_wmma;
+    __shared__ __attribute__((aligned(16))) char smem[exl3_gemm_smem<bits_x2, BM>()];
+    const int n = a.n, k = a.k;
+    const int n_cb = n / BN, cb = blockIdx.x % n_cb;
+    const bool second = blockIdx.x / n_cb % 2;
+    const half * xh = (const half *) (second ? b.xh : a.xh);
+    const uint32_t * packed = second ? b.packed : a.packed;
+    const half * svh = second ? b.svh : a.svh;
+    float * dst = second ? b.dst : a.dst;
+    const int64_t * slots = second ? b.slots : a.slots;
+    const int slot_stride = second ? b.slot_stride : a.slot_stride;
+    const int tile0 = chunk->tile0, n_tiles = chunk->tiles, row0 = chunk->row0;
+    const size_t bank_words = size_t(k / 16) * (n / 16) * (4 * bits_x2);
+    for (int t = blockIdx.x / (2 * n_cb); t < n_tiles; t += gridDim.x / (2 * n_cb)) {
+        const int4 tile = tiles[tile0 + t];
+        const int64_t * slot = slots ? slots + size_t(tile.w)*slot_stride : nullptr;
+        const uint32_t * bank = slot ? (const uint32_t *) slot[0] : packed + size_t(tile.w) * bank_words;
+        const half * scales = slot ? (const half *) slot[2] : svh + size_t(tile.w) * n;
+        exl3_gemm_tile<bits_x2, BM, NT>(smem, xh + size_t(tile.x - row0) * k, bank, scales, dst, a.perm + tile.x, tile.y, n, k, cb * BN,
+                                        cache_order ? cb : (tile0 + t) * n_cb + cb);
+        gemm_wmma_lds_barrier();
+    }
+#else
+    GGML_UNUSED_VARS(a, b, tiles, chunk, cache_order);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static void exl3_slot_args(ggml_cuda_exl3_args & a, const ggml_tensor * dst) {
     if (dst->src[5]) {
         a.slots = (const int64_t *) dst->src[5]->data;
@@ -961,9 +1044,11 @@ static void exl3_slot_args(ggml_cuda_exl3_args & a, const ggml_tensor * dst) {
 // Routed banks above 8 rows, decoding the banks in the GEMM: sort the assignments by expert on the device, then per
 // chunk of rows rotate them to FP16 and run the GEMM over the chunk's tiles of up to BM rows of one expert each. The
 // host launches the chunks of all assignments; with invalid experts the last ones can be empty.
-// With up, the input is the SwiGLU of gate and up (rows x_stride apart, 0: k).
+// With up, the input is the SwiGLU of gate and up (rows x_stride apart, 0: k). With second, a projection of the same
+// input, routing and shape (ggml_cuda_op_exl3_routed_pair) runs along: one routing, one input pass and one GEMM launch
+// per chunk for both.
 static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * gate = nullptr,
-                             const float * up = nullptr, int64_t x_stride = 0) {
+                             const float * up = nullptr, int64_t x_stride = 0, ggml_tensor * second = nullptr) {
     using gemm_wmma::BN;
     constexpr int BM = 128, NT = 256;
     const int k = dst->src[2]->ne[0], n = dst->ne[0], used = dst->ne[1], assignments = dst->ne[1] * dst->ne[2];
@@ -971,6 +1056,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     cudaStream_t stream = ctx.stream();
 
     // a chunk's rotated rows take at most 32 MiB, so they stay in the Infinity Cache for its column blocks
+    // (a pair keeps two; half-size chunks for it were 2% slower)
     const int chunk_rows = std::max<int>(BM, (32ll << 20) / (2ll * k));
     const int max_chunks = (assignments + chunk_rows - 1) / chunk_rows;
     const int max_tiles  = std::min(experts, assignments) + (assignments + BM - 1) / BM;
@@ -988,7 +1074,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     // the fused MoE reduction after it reads FP16 (ggml_cuda_mark_exl3_f16_experts)
     const bool half_out = ctx.rdna4.exl3_f16_out.count(dst) != 0;
     exl3_route_hist<<<n_blocks, EXL3_ROUTE_BLOCK, experts * sizeof(int32_t), stream>>>(ids, ws.get(), (uint32_t *) dst->data,
-                                                                                         assignments, experts, n, half_out);
+        second ? (uint32_t *) second->data : nullptr, assignments, experts, n, half_out);
     exl3_route_plan<BM><<<1, EXL3_ROUTE_THREADS, 0, stream>>>(ws.get(), n_blocks, ws.get() + o_offset, ws.get() + o_tile0,
                                                               chunks, tiles, experts, chunk_rows, max_chunks);
     exl3_route_place<<<n_blocks, EXL3_ROUTE_BLOCK, 0, stream>>>(ids, ws.get(), ws.get() + o_offset, ws.get() + o_perm,
@@ -1005,12 +1091,42 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         args.x = gate;
         args.x_stride = x_stride;
     }
+    ggml_cuda_pool_alloc<half> xh2(ctx.pool());
+    ggml_cuda_exl3_args args2 = args;
+    if (second) {
+        args2.packed = (const uint32_t *) second->src[0]->data;
+        args2.suh = (const half *) second->src[2]->data;
+        args2.svh = (const half *) second->src[3]->data;
+        args2.dst = (float *) second->data;
+        args2.xh = xh2.alloc(size_t(xh_rows) * k);
+        exl3_slot_args(args2, second);
+    }
     const int input_blocks = (xh_rows + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS;
     // the GEMM blocks loop over the chunk's tiles, about 16 blocks per WGP (nsm counts WGPs; 4 were 2-7% slower, 32
     // no faster)
     const int n_cb = n / BN;
     const int blocks = n_cb * std::max(1, std::min(max_tiles, 16 * ggml_cuda_info().devices[ctx.device].nsm / n_cb));
     const bool cache_order = ggml_get_op_params_i32(dst, 1) != 0;
+    if (second) {
+        const int blocks2 = 2 * n_cb * std::max(1, std::min(max_tiles, 16 * ggml_cuda_info().devices[ctx.device].nsm / (2 * n_cb)));
+        for (int c = 0; c < max_chunks; ++c) {
+            if ((k / 128) % 5 == 0) {
+                exl3_routed_input_pair<8, 5><<<dim3(k / 640, (xh_rows + 7) / 8), 256, 0, stream>>>(args, args2, chunks + c);
+            } else {
+                exl3_routed_input_pair<EXL3_TRANSFORM_ROWS, 1><<<dim3(k / 128, input_blocks), 32 * EXL3_TRANSFORM_ROWS, 0, stream>>>(
+                    args, args2, chunks + c);
+            }
+            switch (args.bits_x2) {
+#define EXL3_ROUTED_CASE(B) case B: \
+                exl3_routed_gemm_decode_pair<B, BM, NT><<<blocks2, NT, 0, stream>>>(args, args2, tiles, chunks + c, cache_order); break;
+                EXL3_ROUTED_CASE(7) EXL3_ROUTED_CASE(8) EXL3_ROUTED_CASE(10) EXL3_ROUTED_CASE(12) EXL3_ROUTED_CASE(14) EXL3_ROUTED_CASE(16)
+#undef EXL3_ROUTED_CASE
+                default: GGML_ABORT("Unsupported EXL3 rate");
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     for (int c = 0; c < max_chunks; ++c) {
         if (up) {
             exl3_routed_input_swiglu<<<dim3(k / 128, input_blocks), 32 * EXL3_TRANSFORM_ROWS, 0, stream>>>(args, chunks + c, up);
@@ -1200,6 +1316,18 @@ void ggml_cuda_op_mul_mat_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return;
     }
     const int k = dst->src[2]->ne[0], n = dst->ne[0], assignments = dst->ne[1] * dst->ne[2];
+    if (ggml_exl3_is_pair(dst)) {
+        // the planes as the two projections, run as one routed op
+        ggml_tensor first = *dst, second = *dst;
+        first.ne[3] = second.ne[3] = 1;
+        second.src[0] = dst->src[7];
+        second.src[2] = dst->src[8];
+        second.src[3] = dst->src[9];
+        second.data = (char *) dst->data + dst->nb[3];
+        first.src[7] = first.src[8] = first.src[9] = second.src[7] = second.src[8] = second.src[9] = nullptr;
+        exl3_routed_gemm(ctx, &first, nullptr, nullptr, 0, &second);
+        return;
+    }
     if (dst->src[4] && dst->ne[2] > 8) {
         if (dst->src[7]) {
             // the SwiGLU of gate (src[1]) and up (ggml_exl3_set_swiglu)

@@ -56,6 +56,12 @@ GGML_API bool ggml_exl3_op_supported(const struct ggml_tensor * op);
 // src[7] = up); gate and up stay live until it runs.
 GGML_API bool ggml_exl3_set_swiglu(struct ggml_tensor * op, struct ggml_tensor * gate, struct ggml_tensor * up);
 GGML_API bool ggml_exl3_set_cache_order(struct ggml_tensor * op);
+// Two routed projections of the same input and routing with banks of the same shape and rate (a MoE layer's gate and up)
+// as one op: the second bank in src[7..9], op param 2 set, and the output's planes ne[3] = 0 and 1 the products of a and
+// b. NULL if they do not qualify (slot tables, fills and SwiGLU inputs do not). Both banks are inputs of the one node, so
+// a scheduler split holds both.
+GGML_API struct ggml_tensor * ggml_mul_mat_exl3_pair(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * b);
+GGML_API bool ggml_exl3_is_pair(const struct ggml_tensor * op);
 // Cache slots anywhere in memory: an I64 table [3, n_slots] of each slot's byte addresses of its packed weights, suh and
 // svh, in the layout of the base bank src[0] (a view with a row stride is allowed). Expert IDs index the table. No
 // allocation; the addresses must stay valid while the op may run.
