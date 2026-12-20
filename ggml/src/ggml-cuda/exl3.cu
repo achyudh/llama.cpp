@@ -566,6 +566,30 @@ void ggml_cuda_exl3_pair_launch(const ggml_cuda_exl3_args & a, const ggml_cuda_e
     CUDA_CHECK(cudaGetLastError());
 }
 
+// gemm_f16_wmma_dtv over two problems of one row count and K in one launch (ggml_cuda_op_exl3_dense_pair): blocks
+// [0, blocks0) are the first problem's, in its own launch order, the rest the second's.
+template<int BM>
+__launch_bounds__(gemm_wmma::THREADS)
+static __global__ void exl3_dense_pair_gemm(const half * __restrict__ x0, const half * __restrict__ w0, const half * __restrict__ svh0,
+                                            float * __restrict__ dst0, int n0, int blocks0,
+                                            const half * __restrict__ x1, const half * __restrict__ w1, const half * __restrict__ svh1,
+                                            float * __restrict__ dst1, int n1, int m, int k) {
+#ifdef GGML_CUDA_GEMM_WMMA
+    using namespace gemm_wmma;
+    __shared__ __attribute__((aligned(16))) char smem[std::max(2 * BN * LDK * 2, YROWS * LDY * 4)];
+    const bool second = blockIdx.x >= blocks0;
+    const int b = second ? blockIdx.x - blocks0 : blockIdx.x, blocks = second ? gridDim.x - blocks0 : blocks0;
+    const int n_rb = (m + BM - 1) / BM, n_cb = blocks / n_rb;
+    const int group = b / (GROUP_M * n_cb), first = group * GROUP_M, size = min(n_rb - first, GROUP_M);
+    const int row_block = first + (b % (GROUP_M * n_cb)) % size, col_block = (b % (GROUP_M * n_cb)) / size;
+    gemm_f16_wmma_dtv_tile<BM>(smem, second ? x1 : x0, second ? w1 : w0, second ? svh1 : svh0, second ? dst1 : dst0, m,
+                               second ? n1 : n0, k, 0, row_block * BM, col_block * BN, n_cb, row_block);
+#else
+    GGML_UNUSED_VARS(x0, w0, svh0, dst0, n0, blocks0, x1, w1, svh1, dst1, n1, m, k);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Decode columns [n0, n0 + gridDim.x * 16) of a dense bank into FP16 w[col - n0][k], k contiguous, for a GEMM.
 // A block decodes eight 16 x 16 tiles of one column strip and writes each column's 128 values contiguously.
 template<int bits_x2>
@@ -1341,6 +1365,20 @@ bool ggml_cuda_op_exl3_dense_pair(ggml_backend_cuda_context & ctx, ggml_tensor *
     };
     const dim3 grid(k / 128, (rows + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS);
     exl3_transform_dense_pair<<<grid, 32 * EXL3_TRANSFORM_ROWS, 0, ctx.stream()>>>(args(a, xa.get()), args(b, xb.get()));
+    // banks that decode in one column chunk each (exl3_dense_gemm's) share one GEMM launch
+    const int chunk = std::max(128, int((64ll << 20) / (2ll * k)) / 128 * 128);
+    if (a->ne[0] <= chunk && b->ne[0] <= chunk) {
+        const int na = a->ne[0], nb = b->ne[0];
+        ggml_cuda_pool_alloc<half> wa(ctx.pool(), size_t(na) * k), wb(ctx.pool(), size_t(nb) * k);
+        const auto aa = args(a, xa.get()), ab = args(b, xb.get());
+        exl3_decode_f16_launch(aa, wa.get(), 0, na, ctx.stream());
+        exl3_decode_f16_launch(ab, wb.get(), 0, nb, ctx.stream());
+        const int n_rb = (rows + 127) / 128, blocks_a = na / gemm_wmma::BN * n_rb, blocks_b = nb / gemm_wmma::BN * n_rb;
+        exl3_dense_pair_gemm<128><<<blocks_a + blocks_b, gemm_wmma::THREADS, 0, ctx.stream()>>>(
+            xa.get(), wa.get(), aa.svh, aa.dst, na, blocks_a, xb.get(), wb.get(), ab.svh, ab.dst, nb, rows, k);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     exl3_dense_gemm(ctx, a, nullptr, nullptr, 0, 1, xa.get());
     exl3_dense_gemm(ctx, b, nullptr, nullptr, 0, 1, xb.get());
     return true;

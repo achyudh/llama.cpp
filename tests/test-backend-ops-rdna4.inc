@@ -773,6 +773,13 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 640, 2560, 512, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 2560, 640, 512, 10, 10));
     }
+    // prefill: the small dense shapes (shared expert gate/up and down, attention k/v and indexer q)
+    for (int rows : {512, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 640, 2560, 1, 4, 1));
+        test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 2560, 640, 1, 4, 1));
+        test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 512, 2560, 1, 4, 1));
+        test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(8, rows, 640, 640, 2560));
+    }
     // prefill: routed gate and up as one paired op
     for (int rows : {512, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, rows, 640, 2560, 512, 10));
