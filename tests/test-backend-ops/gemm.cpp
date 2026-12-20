@@ -949,6 +949,8 @@ static const ggml_type other_types[] = {
 #pragma optimize("", off)
 #endif
 
+#include "rdna4-gemm.inc"
+
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
@@ -1968,6 +1970,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+
+    add_eval_cases_rdna4_gemm(test_cases);
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2063,4 +2067,6 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    add_perf_cases_rdna4_gemm(test_cases);
 }

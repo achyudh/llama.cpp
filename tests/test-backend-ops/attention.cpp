@@ -1247,6 +1247,8 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 #pragma optimize("", off)
 #endif
 
+#include "rdna4-attention.inc"
+
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
 
@@ -2136,6 +2138,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    add_eval_cases_rdna4_attention(test_cases);
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2392,4 +2396,6 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+
+    add_perf_cases_rdna4_attention(test_cases);
 }

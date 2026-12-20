@@ -1,10 +1,10 @@
-// Test cases of the RDNA4 and EXL3 ops and fusions (EXL3 projections, sparse attention over cell lists, hyper-connection
-// kernels, MoE+HC, dilated SSM_CONV, ...): part of test-backend-ops.cpp, included before make_test_cases_eval, after the
-// test cases these derive from.
+// RDNA4 and EXL3 test cases of the other group, included by other.cpp after the test structs they use
 
 // The down projection of a Flash-Next hyper-connection mix with its scale and SiLU, and the inject projection of the same
 // input, in the node order graph_optimize gives them (MUL_MAT, MUL_MAT, SCALE, UNARY)
 struct test_hc_down_inject : public test_case {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const ggml_type type_down;
     const int64_t n_inject;
     const int64_t n_tokens;
@@ -60,6 +60,8 @@ struct test_hc_down_inject : public test_case {
 // with its scale and SiLU, the up projection into the gated dsv4_hc_pre, and the inject projection. On RDNA4 the up
 // projection runs with dsv4_hc_pre in its epilogue.
 struct test_hc_mix : public test_case {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const ggml_type type_w;
     const int64_t n_tokens;
     const bool combine;
@@ -160,6 +162,8 @@ struct test_hc_mix : public test_case {
 
 // ADD(other, MUL(x, SIGMOID(g))) with one g per row: the gate of a shared expert added to the routed output
 struct test_sigmoid_mul_add : public test_case {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const int64_t ncols;
     const int64_t nrows;
     const bool swap; // the gated product is the first ADD operand
@@ -196,6 +200,8 @@ struct test_sigmoid_mul_add : public test_case {
 // grouped norm of the next mix (qwen4exp); RDNA4 prefill batches fuse it. gate: 0 none, 1 sigmoid -> scale (the
 // qwen4exp graph), 2 scale -> sigmoid -> scale
 struct test_dsv4_hc_post_norm : public test_dsv4_hc {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const int64_t n_embd;
     const int64_t n_tokens;
     const int     gate;
@@ -251,11 +257,12 @@ struct test_dsv4_hc_post_norm : public test_dsv4_hc {
     }
 };
 
-// ggml/src/ggml-exl3.h
 extern "C" bool ggml_exl3_set_swiglu(ggml_tensor * op, ggml_tensor * gate, ggml_tensor * up);
 extern "C" ggml_tensor * ggml_mul_mat_exl3_pair(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b);
 
 struct test_mul_mat_exl3 : public test_case {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const int bits_x2;
     const int rows;
     const bool routed;
@@ -337,6 +344,8 @@ struct test_mul_mat_exl3 : public test_case {
 // two adjacent dense projections of one input (a GDN layer's qkv and z), concatenated: above 8 rows the ROCm backend
 // rotates the input once for both (ggml_cuda_op_exl3_dense_pair)
 struct test_mul_mat_exl3_dense_pair : public test_case {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     const int bits_x2, rows, n0, n1, k;
 
     test_mul_mat_exl3_dense_pair(int bits_x2, int rows, int n0, int n1, int k) : bits_x2(bits_x2), rows(rows), n0(n0), n1(n1), k(k) {}
@@ -361,6 +370,8 @@ struct test_mul_mat_exl3_dense_pair : public test_case {
 
 // a MoE layer's routed gate and up projections of one input and routing as one paired op (ggml_mul_mat_exl3_pair)
 struct test_mul_mat_exl3_routed_pair : public test_mul_mat_exl3 {
+    test_group group(ggml_tensor * out) override { GGML_UNUSED(out); return TEST_GROUP_OTHER; }
+
     test_mul_mat_exl3_routed_pair(int bits_x2, int rows, int n, int k, int experts, int used)
         : test_mul_mat_exl3(bits_x2, rows, true, n, k, experts, used, 1) {}
 
@@ -385,170 +396,7 @@ struct test_mul_mat_exl3_routed_pair : public test_mul_mat_exl3 {
     }
 };
 
-// the routed reduction, the shared expert's ADD and the combine's hc_post [-> the next mix's RMS norm]: one kernel on
-// RDNA4 prefill batches (G2) at the Flash-Next and Qwen4 widths
-struct test_moe_hc : public test_moe_reduce {
-    const bool norm;
-    const bool gated;
-    const bool expose_reduction;
-    const bool nonadjacent;
-    std::vector<ggml_tensor *> checked;
-
-    test_moe_hc(int64_t n_embd, int64_t n_expert_used, int rows, bool norm, bool gated, bool expose_reduction = false, bool nonadjacent = false)
-        : test_moe_reduce(n_embd, n_expert_used, rows, false, true), norm(norm), gated(gated),
-          expose_reduction(expose_reduction), nonadjacent(nonadjacent) {}
-
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_HC"; }
-
-    std::string vars() override { return test_moe_reduce::vars() + "," + VARS_TO_STR4(norm, gated, expose_reduction, nonadjacent); }
-
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return checked; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * reduced = test_moe_reduce::build_graph(ctx);
-        ggml_tensor * shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-        if (nonadjacent) { shared = ggml_silu(ctx, shared); }
-        ggml_tensor * x = ggml_add(ctx, reduced, shared);
-        ggml_tensor * residual = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
-        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
-        if (nonadjacent) { post = ggml_add(ctx, post, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens)); }
-        if (gated) {
-            post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 0.25f)), 2.0f);
-        }
-        ggml_tensor * sum = ggml_dsv4_hc_post(ctx, x, residual, post, nullptr);
-        ggml_tensor * out = sum;
-        checked = { sum };
-        if (norm) {
-            ggml_tensor * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
-            out = ggml_mul(ctx, ggml_rms_norm(ctx, sum, 1e-6f), weight);
-            checked.push_back(out);
-        }
-        if (expose_reduction) {
-            ggml_set_output(reduced);
-            checked.push_back(reduced);
-        }
-        return out;
-    }
-};
-
-// flash attention over cell lists (ggml_flash_attn_ext_set_cells) instead of a mask
-struct test_flash_attn_ext_cells : public test_flash_attn_ext {
-    const int64_t n_list;
-    const bool correlated; // rows in groups of 16 share a base list and redraw a quarter of it (prefill lists of a model)
-
-    test_flash_attn_ext_cells(int64_t hsk, int64_t hsv, int64_t nh, std::array<int64_t, 2> nr23, int64_t kv, int64_t nb,
-            ggml_type type_K, ggml_type type_V, int64_t n_list, bool correlated = false)
-        : test_flash_attn_ext(hsk, hsv, nh, nr23, kv, nb, false, false, 0.0f, 0.0f, GGML_PREC_F32, type_K, type_V,
-                              {0, 1, 2, 3}, true, false, n_list), n_list(n_list), correlated(correlated) {}
-
-    std::string vars() override {
-        return test_flash_attn_ext::vars() + ",cells=1" + (correlated ? ",correlated=1" : "");
-    }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * out = test_flash_attn_ext::build_graph(ctx);
-        ggml_tensor * cells = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_list, nb, 1, nr23[1]);
-        ggml_set_name(cells, "cells");
-        ggml_flash_attn_ext_set_cells(out, cells);
-        return out;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        test_flash_attn_ext::initialize_tensors(ctx);
-        ggml_tensor * t = ggml_get_tensor(ctx, "cells");
-        // ascending distinct cells, at least one per row, then -1
-        std::mt19937 gen(0x5A18);
-        std::vector<int32_t> order(kv);
-        std::vector<int32_t> data(ggml_nelements(t), -1);
-        std::vector<int32_t> base(kv);
-        for (int64_t row = 0; row < ggml_nrows(t); ++row) {
-            const int64_t count = std::max<int64_t>(1, std::min(kv, n_list) - row % 17);
-            if (!correlated || row % 16 == 0) {
-                for (int64_t i = 0; i < kv; ++i) {
-                    base[i] = i;
-                }
-                std::shuffle(base.begin(), base.end(), gen);
-            }
-            order = base;
-            if (correlated) {
-                // swap a quarter of the first count cells for cells past them
-                for (int64_t i = 0; i < count && count < kv; i += 4) {
-                    std::swap(order[i], order[count + gen() % (kv - count)]);
-                }
-            }
-            std::sort(order.begin(), order.begin() + count);
-            std::copy(order.begin(), order.begin() + count, data.begin() + row*n_list);
-        }
-        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
-    }
-};
-
-struct test_flash_attn_ext_cells_equal : public test_flash_attn_ext_cells {
-    const bool empty;
-
-    test_flash_attn_ext_cells_equal(int64_t kv, int64_t n_list, ggml_type type, bool empty = false)
-        : test_flash_attn_ext_cells(256, 256, 2, {12, 1}, kv, 1, type, type, n_list), empty(empty) {}
-
-    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT"; }
-    std::string vars() override { return test_flash_attn_ext_cells::vars() + ",mask_cells_equal=1,empty=" + std::to_string(empty); }
-    bool run_whole_graph() override { return true; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto * lists = test_flash_attn_ext_cells::build_graph(ctx);
-        auto * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nr23[1]);
-        ggml_set_name(mask, "mask_cells");
-        auto * full = ggml_flash_attn_ext(ctx, lists->src[0], lists->src[1], lists->src[2], mask,
-                                        1.0f/sqrtf(hsk), 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_n_kv_max(full, n_list);
-        ggml_prec_set_acc(full, GGML_PREC_F32);
-        return ggml_concat(ctx, full, lists, 3);
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        test_flash_attn_ext_cells::initialize_tensors(ctx);
-        auto * cells = ggml_get_tensor(ctx, "cells");
-        std::vector<int32_t> ids(ggml_nelements(cells));
-        ggml_backend_tensor_get(cells, ids.data(), 0, ids.size()*sizeof(int32_t));
-        if (empty) {
-            std::fill(ids.begin(), ids.end(), -1);
-            ggml_backend_tensor_set(cells, ids.data(), 0, ids.size()*sizeof(int32_t));
-        }
-        auto * mask = ggml_get_tensor(ctx, "mask_cells");
-        std::vector<ggml_fp16_t> data(ggml_nelements(mask), ggml_fp32_to_fp16(-INFINITY));
-        for (int64_t r = 0; r < ggml_nrows(cells); ++r) {
-            for (int64_t j = 0; j < n_list && ids[r*n_list + j] >= 0; ++j) {
-                data[r*kv + ids[r*n_list + j]] = ggml_fp32_to_fp16(0.0f);
-            }
-        }
-        ggml_backend_tensor_set(mask, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
-    }
-
-    double err(const float * a, const float * b, size_t n) override {
-        if (memcmp(a, a + n/2, n/2*sizeof(float)) || memcmp(b, b + n/2, n/2*sizeof(float))) {
-            return INFINITY;
-        }
-        return test_flash_attn_ext::err(a, b, n);
-    }
-};
-
-// ggml_top_k_cells: the cells ggml_top_k_mask keeps with a finite mask value, as ascending lists
-struct test_top_k_cells : public test_top_k_mask {
-    test_top_k_cells(ggml_type type, int64_t n_kv, int64_t n_blk, int64_t n_pick, int64_t n_top, int64_t n_extra, bool score,
-            int64_t nb, int64_t nh, int64_t ns, bool real)
-        : test_top_k_mask(type, n_kv, n_blk, n_pick, n_top, n_extra, score, nb, nh, ns, real) {}
-
-    std::string op_desc(ggml_tensor *) override { return "TOP_K_MASK"; }
-    std::string vars() override { return test_top_k_mask::vars() + ",cells=1"; }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        auto * full = test_top_k_mask::build_graph(ctx);
-        ggml_tensor * out = ggml_top_k_cells(ctx, full->src[0], full->src[1], full->src[2], full->src[3], full->src[4]);
-        ggml_set_name(out, "cells");
-        return out;
-    }
-};
-
-static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & test_cases) {
+static void add_eval_cases_rdna4_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int bits_x2 : {7, 8, 10, 12, 14, 16}) {
         for (int rows : {1, 4, 5}) {
             for (bool routed : {false, true}) {
@@ -557,6 +405,7 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         }
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 8, false));
     }
+
     // Qwen4-35B-A3B EXL3 6.08 bpw: K8 dense projections of a 2048-wide model (attention, GDN, shared experts) at decode
     // and prefill widths, and its K6 routed experts (256 of them, 8 used, 2048 x 512)
     for (int rows : {1, 5, 8, 33}) {
@@ -566,6 +415,7 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(12, rows, true, 512, 2048, 32, 8, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(12, rows, true, 2048, 512, 32, 8, 8));
     }
+
     // Small routed groups, including the 64-assignment dispatch boundary and its fallback.
     for (int bits_x2 : {7, 8}) {
         for (int rows : {2, 3, 6}) {
@@ -584,13 +434,16 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 8, true, 256, 128, 16, 8, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 5, true, 256, 128, 16, 13, 13));
     }
+
     for (int rows : {1, 4, 5, 8}) {
         test_cases.emplace_back(new test_mul_mat_exl3(10, rows, false, 2560, 2560));
     }
+
     // the vocabulary head is wider than any layer projection
     for (int rows : {1, 4, 5, 8}) {
         test_cases.emplace_back(new test_mul_mat_exl3(12, rows, false, 248320, 2560));
     }
+
     // dense banks above 8 rows: FP16 GEMM, at 2560 inputs and 16384 outputs in two decode chunks
     for (int bits_x2 : {7, 8, 12, 16}) {
         for (int rows : {9, 64, 300}) {
@@ -599,7 +452,9 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 33, false, 640, 2560));
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 33, false, 2560, 640));
     }
+
     test_cases.emplace_back(new test_mul_mat_exl3(7, 17, false, 16384, 2560));
+
     // routed banks above 8 rows: FP16 GEMM decoding the banks over tiles of one expert's rows; expert 0 spans several
     // tiles, and down projections read one input row per slot
     for (int bits_x2 : {7, 8, 12, 16}) {
@@ -610,39 +465,36 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 33, true, 640, 2560, 32, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, 33, true, 2560, 640, 32, 10, 10));
     }
+
     test_cases.emplace_back(new test_mul_mat_exl3(8, 64, true));
+
     test_cases.emplace_back(new test_mul_mat_exl3(14, 33, true, 640, 2560, 32, 10, 1));
-    // F16 weights with 64 or more rows on RDNA4 (the EXL3 WMMA GEMM with a plain epilogue): outputs that are not a
-    // multiple of 128 and partial row blocks
-    for (int64_t n : {64, 129, 300}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 320, n, 640, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 200, n, 320, {1, 1}, {1, 1}));
-    }
-    // narrow outputs of long K: the Flash-Next hyper-connection and gate projections
-    for (int64_t n : {129, 300}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 320, n, 10240, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   4, n, 10240, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  48, n,  2560, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,   1, n,  2560, {1, 1}, {1, 1}));
-    }
+
     // 7000 assignments of 2560 inputs are two chunks of rotated rows, with expert 0's rows in both
     test_cases.emplace_back(new test_mul_mat_exl3(7, 700, true, 640, 2560, 64, 10, 1));
+
     // a MoE cache bank as the routed bank: thousands of slots (the routing plan's threads take several experts each)
     test_cases.emplace_back(new test_mul_mat_exl3(8, 16, true, 256, 128, 3000, 10, 1));
+
     test_cases.emplace_back(new test_mul_mat_exl3(8, 300, true, 256, 128, 3000, 10, 10));
+
     // routed up and gate as one op: rates staged in registers and in LDS, 2 chunks of rotated rows (7000 assignments),
     // a 128-column-group input (k 256) and thousands of slots
     for (int bits_x2 : {7, 8, 12}) {
         test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(bits_x2, 33, 640, 2560, 32, 10));
     }
+
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 700, 640, 2560, 64, 10));
+
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(16, 300, 256, 128, 16, 4));
+
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 300, 256, 128, 3000, 10));
 
     for (int rows : {9, 300, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(8, rows, 256, 256, 256));
         test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(7, rows, 384, 128, 640));
     }
+
     for (int bits_x2 : {12, 16}) {
         test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(bits_x2, 33, 256, 512, 256));
     }
@@ -665,65 +517,13 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_dsv4_hc_post_norm(128, 21, gate));
     }
 
-    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
-        // as cell lists: picks as cells, broadcast rows, and more cells than one chunk (2^18)
-        test_cases.emplace_back(new test_top_k_cells(type,    256, 4,     64,  16, 3, true,  32, 1, 1, false));
-        test_cases.emplace_back(new test_top_k_cells(type,   1001, 4,     70,  16, 3, true,   7, 1, 1, false));
-        test_cases.emplace_back(new test_top_k_cells(type,   4096, 4,   1024, 512, 3, true,  64, 1, 2, true));
-        test_cases.emplace_back(new test_top_k_cells(type,   1001, 0,      0,  64, 0, false,  7, 1, 3, false));
-        test_cases.emplace_back(new test_top_k_cells(type,    512, 16,    32,   4, 0, true,   6, 4, 1, false));
-        test_cases.emplace_back(new test_top_k_cells(type, 300000, 4,  75000, 512, 3, true,   3, 1, 1, false));
-        test_cases.emplace_back(new test_top_k_cells(type, 300000, 4,  75000, 512, 3, true,   3, 1, 1, true));
-        for (int64_t n_kv : {16384, 16385, 32768, 32769, 131072, 131073}) {
-            test_cases.emplace_back(new test_top_k_cells(type, n_kv, 4, n_kv/4, 512, 3, true, 5, 1, 1, true));
-        }
-    }
-
-    // cell lists instead of a mask: decode, the dense fallback below the prefill threshold, sparse prefill, short K/V
-    for (int nb : { 1, 5, 67 }) {
-        test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 1}, 32768, nb, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2051));
-    }
-    test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 1}, 4096,  64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2051));
-    test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 1}, 1024,   4, GGML_TYPE_F16,  GGML_TYPE_F16,  2051));
-    test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 2}, 32768, 64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2051));
-    for (int64_t kv : {256, 512, 1024, 2048}) {
-        test_cases.emplace_back(new test_flash_attn_ext_cells_equal(kv, kv + 3, GGML_TYPE_Q8_0));
-        test_cases.emplace_back(new test_flash_attn_ext_cells_equal(kv, 2051, GGML_TYPE_F16));
-    }
-
-    test_cases.emplace_back(new test_flash_attn_ext_cells_equal(1024, 2051, GGML_TYPE_Q8_0, true));
-
-    // the Flash-Next hyper-connection projections at decode widths: expansion 320 -> 10240 and reduction 10240 -> 320
-    for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 10240, n, 320, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 320, n, 10240, {1, 1}, {1, 1}));
-    }
-    // the same projections with Q8_0 weights (LLAMA_HC_Q8): the HC mat-vec kernels to 5 columns, F16 copies above
-    for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 129}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 10240, n, 320, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 320, n, 10240, {1, 1}, {1, 1}));
-    }
-
     // the indexer selection of verify batches
     for (int64_t cols : {4096, 8192, 22528, 32768}) {
         for (int64_t rows : {2, 5, 8}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, rows, 1, 1}, 512));
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, rows, 1, 1}, 512, true));
-            test_cases.emplace_back(new test_top_k_inf({cols, rows, 1, 1}, 512));
         }
     }
-
-    for (auto [n_embd, n_used] : { std::pair<int64_t, int64_t>{ 2560, 10 }, { 2048, 8 } }) {
-        for (int rows : { 5, 21, 128 }) {
-            for (bool norm : { false, true }) {
-                for (bool gated : { false, true }) {
-                    test_cases.emplace_back(new test_moe_hc(n_embd, n_used, rows, norm, gated));
-                }
-            }
-        }
-    }
-    test_cases.emplace_back(new test_moe_hc(2560, 10, 21, true, true, true));
-    test_cases.emplace_back(new test_moe_hc(2560, 10, 21, true, true, false, true));
 
     for (ggml_type type_down : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (int64_t n_tokens : {1, 2, 3, 4, 5, 6}) {
@@ -738,15 +538,9 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
             }
         }
     }
-
-    // conv state + store + ssm_conv + silu: replay fuses any width (prefill in token blocks), the state form up to 32
-    // tokens (the upstream cases' "with 40 tokens it is not fused" holds for the state form only).
-    // prefill: the token-blocked form (65 tokens: a partial block; 4096: the GDN conv of a Flash-Next ubatch)
-    test_cases.emplace_back(new test_ssm_conv_state(1024, 65, 2, true, false));
-    test_cases.emplace_back(new test_ssm_conv_state(8192, 4096, 1, true, false));
 }
 
-static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & test_cases) {
+static void add_perf_cases_rdna4_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // EXL3 projections of a 2560-wide MoE: one expert's gate/up and down, and 256 experts' gate as one matrix
     for (int bits_x2 : {7, 8}) {
         for (int rows : {1, 8}) {
@@ -755,24 +549,20 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
             test_cases.emplace_back(new test_mul_mat_exl3(bits_x2, rows, false, 640*256, 2560));
         }
     }
+
     // prefill: the widest dense projections (attention q and GDN qkv in, attention and GDN out)
     for (int rows : {512, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 12288, 2560));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 10240, 2560));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 2560, 6144));
     }
-    // prefill: the F16 hyper-connection projections (10240 -> 320 -> 10240)
-    for (int64_t rows : {512, 4096}) {
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 320, rows, 10240, {1, 1}, {1, 1}));
-        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 10240, rows, 320, {1, 1}, {1, 1}));
-    }
-    // prefill: sparse attention over cell lists (Flash-Next: 24 heads, 2 KV heads, ~2050 cells a row) at 16k
-    test_cases.emplace_back(new test_flash_attn_ext_cells(256, 256, 2, {12, 1}, 16384, 4096, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2051, true));
+
     // prefill: routed gate/up and down over 512 experts, 10 per token
     for (int rows : {512, 4096, 8192, 16384}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 640, 2560, 512, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, true, 2560, 640, 512, 10, 10));
     }
+
     // prefill: the small dense shapes (shared expert gate/up and down, attention k/v and indexer q)
     for (int rows : {512, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 640, 2560, 1, 4, 1));
@@ -780,20 +570,17 @@ static void add_test_cases_rdna4_perf(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_mat_exl3(8, rows, false, 512, 2560, 1, 4, 1));
         test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(8, rows, 640, 640, 2560));
     }
+
     // prefill: routed gate and up as one paired op
     for (int rows : {512, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, rows, 640, 2560, 512, 10));
     }
+
     // prefill: the routed down projection and the dense FFN's down projection (6144 -> 2560) of a SwiGLU
     for (int rows : {512, 4096}) {
         test_cases.emplace_back(new test_mul_mat_exl3(7, rows, true, 2560, 640, 512, 10, 10, 1));
         test_cases.emplace_back(new test_mul_mat_exl3(7, rows, true, 2560, 640, 512, 10, 10, 4));
         test_cases.emplace_back(new test_mul_mat_exl3(14, rows, false, 2560, 6144, 1, 4, 1, 2));
         test_cases.emplace_back(new test_mul_mat_exl3(14, rows, false, 2560, 6144, 1, 4, 1, 3));
-    }
-
-    // Flash-Next / Qwen3.5-27B-like: 16 key heads, 48 value heads (the RDNA4 chunked path)
-    for (int n_tokens : { 512, 1024, 2048, 4096 }) {
-        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, n_tokens, 1, 3));
     }
 }

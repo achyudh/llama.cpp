@@ -4111,6 +4111,8 @@ struct test_l2_norm_batch : public test_case {
 #pragma optimize("", off)
 #endif
 
+#include "rdna4-fusion.inc"
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // fused relu + sqr (squared ReLU)
@@ -4982,6 +4984,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    add_eval_cases_rdna4_fusion(test_cases);
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

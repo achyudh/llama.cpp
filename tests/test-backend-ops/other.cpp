@@ -3950,6 +3950,8 @@ struct test_falcon : public test_llm {
 #pragma optimize("", off)
 #endif
 
+#include "rdna4-other.inc"
+
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // unary ops
@@ -5018,6 +5020,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    add_eval_cases_rdna4_other(test_cases);
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -5278,4 +5282,6 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
     }
+
+    add_perf_cases_rdna4_other(test_cases);
 }

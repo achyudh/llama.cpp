@@ -523,6 +523,8 @@ struct test_rwkv_wkv7 : public test_case {
 #pragma optimize("", off)
 #endif
 
+#include "rdna4-recurrent.inc"
+
 void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
@@ -776,4 +778,6 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 512, 1, 3, false, 4, false));
+
+    add_perf_cases_rdna4_recurrent(test_cases);
 }
