@@ -781,10 +781,13 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+        // only the parts still mapped: a part unmapped before may hold another mapping by now (the GPU runtime places
+        // pinned staging buffers in such holes), which munmap would remove under its owner
+        for (const auto & frag : mapped_fragments) {
+            const size_t lo = std::max(frag.first, first), hi = std::min(frag.second, last);
+            if (lo < hi && munmap((uint8_t *) addr + lo, hi - lo)) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+            }
         }
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
