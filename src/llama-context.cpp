@@ -2262,6 +2262,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 // the n-gram lookahead of the EXL3 runtime (llama-exl3-runtime.h)
+void llama_context::ngram_prefetch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev) {
+    if (exl3) {
+        exl3->ngram_prefetch(tokens, n_tokens, prev, n_prev);
+    }
+}
+
 uint32_t llama_context::ngram_hint_history() const {
     return exl3 ? exl3->ngram_hint_history() : 0;
 }
@@ -5274,6 +5280,11 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
 void llama_set_ngram_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
         const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev) {
     ctx->set_ngram_hint(seq_id, pos, tokens, n_tokens, prev, n_prev);
+}
+
+void llama_ngram_prefetch(llama_context * ctx, const llama_token * tokens, uint32_t n_tokens, const llama_token * prev,
+                          uint32_t n_prev) {
+    ctx->ngram_prefetch(tokens, n_tokens, prev, n_prev);
 }
 
 uint32_t llama_ngram_hint_history(const llama_context * ctx) {

@@ -1361,6 +1361,13 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+// Large sequence-state blocks (checkpoints, prompt cache entries) for common_no_init_allocator on Linux. glibc returns a
+// freed block above 32 MiB to the system, and a fresh one takes a page fault per page on its first write: ~30 ms for a
+// 125 MiB checkpoint read from the device. So blocks of 16 MiB and more are kept when freed, up to 1 GiB, and taken again
+// by requests of 80-100% of their size.
+void * common_state_block_alloc(size_t size);
+void   common_state_block_free(void * p, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1383,6 +1390,14 @@ struct common_no_init_allocator : std::allocator<T> {
 
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
+    }
+#elif defined(__linux__)
+    T * allocate(size_t n) {
+        return (T *) common_state_block_alloc(n * sizeof(T));
+    }
+
+    void deallocate(T * p, size_t n) {
+        common_state_block_free(p, n * sizeof(T));
     }
 #endif
 };

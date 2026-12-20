@@ -2120,6 +2120,27 @@ private:
         }
     }
 
+    // the n-gram lookahead: a prompt that shares less than a ubatch with the slot's tokens starts at or near 0, so the
+    // n-gram rows of its first ubatch are gathered while the prompt cache is updated and the first graph is built (the
+    // lookahead covers the later ubatches; rows of another start are not taken)
+    void prefetch_ngram(const server_slot & slot, const server_task & task) {
+        const uint32_t n_prev = llama_ngram_hint_history(ctx_tgt);
+        const int64_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        if (n_prev == 0 || slots.size() != 1 || task.type != SERVER_TASK_TYPE_COMPLETION || task.tokens.has_mtmd ||
+                (int64_t) slot.prompt.tokens.get_common_prefix(task.tokens) >= n_ubatch) {
+            return;
+        }
+        const int64_t count = std::min<int64_t>(n_ubatch, task.n_tokens());
+        if (count <= 8) {
+            return;
+        }
+        std::vector<llama_token> first(count), prev(n_prev, LLAMA_TOKEN_NULL);
+        for (int64_t i = 0; i < count; ++i) {
+            first[i] = task.tokens[i];
+        }
+        llama_ngram_prefetch(ctx_tgt, first.data(), count, prev.data(), n_prev);
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -3346,6 +3367,7 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    prefetch_ngram(*slot, task);
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }

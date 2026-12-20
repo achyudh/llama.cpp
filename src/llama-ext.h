@@ -220,6 +220,12 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 LLAMA_API void llama_set_ngram_hint(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
                                     const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev);
 
+// EXL3 n-gram lookahead: start gathering, now, the n-gram rows of the first ubatch of the caller's next llama_decode
+// call (the tokens it decodes first and the n_prev before them, as for llama_set_ngram_hint), e.g. while the caller
+// prepares that call; the ubatch takes them if they are its rows
+LLAMA_API void llama_ngram_prefetch(struct llama_context * ctx, const llama_token * tokens, uint32_t n_tokens,
+                                    const llama_token * prev, uint32_t n_prev);
+
 // the n_prev llama_set_ngram_hint needs, 0 when the context has no n-gram lookahead
 LLAMA_API uint32_t llama_ngram_hint_history(const struct llama_context * ctx);
 

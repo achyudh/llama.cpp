@@ -272,6 +272,19 @@ void llama_exl3_runtime::set_ngram_hint(llama_seq_id seq_id, llama_pos pos, cons
     ngram_hint.prev.assign(prev, prev + n_prev);
 }
 
+void llama_exl3_runtime::ngram_prefetch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev) {
+    if (!ngram_on || !tokens || n_tokens <= 8 || n_prev != ngram_hint_history() || (n_prev && !prev)) {
+        return;
+    }
+    const int32_t n_vocab = model->vocab.n_tokens();
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) {
+            return;
+        }
+    }
+    ngram_launch(tokens, std::min<uint32_t>(n_tokens, n_ubatch), prev, n_prev);
+}
+
 void llama_exl3_runtime::begin_decode() {
     ngram_hint_call = std::move(ngram_hint);
     ngram_hint = {};

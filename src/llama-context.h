@@ -171,6 +171,7 @@ struct llama_context {
 
     // predecessors the n-gram lookahead needs before a run of tokens, 0 when it is off
     uint32_t ngram_hint_history() const;
+    void ngram_prefetch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);

@@ -82,6 +82,8 @@ public:
     // the n-gram lookahead: the predecessors a hint needs (0 when it is off), the caller's next decode call, the start
     // of a decode call (the hint holds for it only), and after the inputs of each of its ubatches are set
     uint32_t ngram_hint_history() const;
+    // gather the rows of the first ubatch of the caller's next decode call now (llama_ngram_prefetch)
+    void ngram_prefetch(const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev);
     void set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
                         const llama_token * prev, uint32_t n_prev);
     void begin_decode();
