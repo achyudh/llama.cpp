@@ -769,13 +769,26 @@ int64_t llama_moe_cache_exl3_impl::copy_experts(ggml_backend_t backend, const gg
     const int c = it->second.col;
     const size_t nb2 = g.ref[c]->nb[2];
     auto address = [&](int32_t slot) { return g.table[(size_t) slot*n_cols + c]; };
-    // a run of experts in consecutive slots whose storage is contiguous (the same bank or region)
+    // the buffer that holds a slot: the cache's, or the lent staging, compute or KV storage of its region
+    auto region_of = [&](int32_t slot) -> int {
+        return slot < g.n_base ? 0 : slot < g.compute.first ? 1 : slot < g.kv.first ? 2 : 3;
+    };
+    ggml_backend_buffer_t buffer = nullptr;
+    switch (region_of(s)) {
+        case 0: buffer = buf.get(); break;
+        case 1: buffer = g.staging.buffer; break;
+        case 2: buffer = g.compute.buffer; break;
+        default: buffer = kv_tensors[g.kv.kv_at[s - g.kv.first][c].first]->buffer; break;
+    }
+    if (!buffer) {
+        return 0;
+    }
+    // a run of experts in consecutive slots of one region whose storage is contiguous
     int64_t n = 1;
     while (e + n <= last && s + n < g.n_slots && l.map[e + n] == s + n && g.act.active[s + n] &&
-            address(s + (int32_t) n) == address(s) + (int64_t) (n*nb2)) {
+            region_of(s + (int32_t) n) == region_of(s) && address(s + (int32_t) n) == address(s) + (int64_t) (n*nb2)) {
         n++;
     }
-    ggml_backend_buffer_t buffer = s < g.n_base ? buf.get() : s < g.compute.first ? g.staging.buffer : g.compute.buffer;
     ggml_context_ptr views(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
     ggml_tensor * src_view = ggml_new_tensor_3d(views.get(), g.ref[c]->type, g.ref[c]->ne[0], g.ref[c]->ne[1], n);
     src_view->buffer = buffer;
