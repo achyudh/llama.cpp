@@ -212,6 +212,28 @@ static __global__ void dsv4_hc_post(
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
 }
 
+bool ggml_cuda_hc_post_fusion_enabled(int device) {
+    static const bool enabled = getenv("GGML_CUDA_HC_POST_FUSION") == nullptr || atoi(getenv("GGML_CUDA_HC_POST_FUSION")) != 0;
+    return enabled && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc);
+}
+
+// identity comb, F32, contiguous: one block row per (token, stream), four columns per thread
+template <bool gated>
+static __global__ void dsv4_hc_post_vec_f32(const float4 * x, const float4 * residual, const float * post, float4 * dst,
+        int ncols4, int hc, float gate_in, float gate_out) {
+    const int64_t row   = blockIdx.x;
+    const int64_t token = row / hc;
+    const int     col   = blockIdx.y * blockDim.x + threadIdx.x;
+    if (col >= ncols4) {
+        return;
+    }
+    float p = post[row];
+    if constexpr (gated) {
+        p = ggml_cuda_hc_post_gate(p, gate_in, gate_out);
+    }
+    dst[row * ncols4 + col] = ggml_cuda_hc_post_identity(x[token * ncols4 + col], residual[row * ncols4 + col], p);
+}
+
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
 static __global__ void dsv4_hc_weights_f32(
         const float * x,
@@ -393,6 +415,20 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
+
+    if constexpr (std::is_same_v<T, float>) {
+        if (!comb && n_tokens > 8 && n_embd % 4 == 0 && n_tokens * hc <= INT_MAX && ggml_cuda_hc_post_fusion_enabled(ctx.device) &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(post) && ggml_is_contiguous(dst) &&
+                ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(residual, 16) && ggml_cuda_is_aligned(dst, 16)) {
+            const int  ncols4 = (int) (n_embd / 4);
+            const dim3 grid((unsigned) (n_tokens * hc), (ncols4 + 255) / 256);
+            auto kernel = gated ? dsv4_hc_post_vec_f32<true> : dsv4_hc_post_vec_f32<false>;
+            kernel<<<grid, 256, 0, ctx.stream()>>>((const float4 *) x->data, (const float4 *) residual->data,
+                    (const float *) post->data, (float4 *) dst->data, ncols4, (int) hc, gate_in, gate_out);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * hc * n_tokens;

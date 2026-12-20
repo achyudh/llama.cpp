@@ -214,6 +214,15 @@ LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
 
+// EXL3 n-gram lookahead: the tokens the caller decodes next in seq_id, from position pos, and the n_prev tokens before
+// them (oldest first, LLAMA_TOKEN_NULL where there is none), so the last prefill ubatch of the next llama_decode call
+// gathers the n-gram rows of the first ubatch of the call after it. Holds for that call only.
+LLAMA_API void llama_set_ngram_hint(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
+                                    const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev);
+
+// the n_prev llama_set_ngram_hint needs, 0 when the context has no n-gram lookahead
+LLAMA_API uint32_t llama_ngram_hint_history(const struct llama_context * ctx);
+
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 

@@ -15,6 +15,10 @@
 #include <regex>
 #include <unordered_set>
 
+#ifdef __linux__
+#include <fcntl.h>
+#endif
+
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
@@ -1535,7 +1539,25 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     GGML_ASSERT(ggml_nbytes(&t_meta) == ggml_nbytes(cur));
 
+    // F16 weights the model asks for in Q8_0: load_all_data quantizes them as they load, which needs a buffer it
+    // copies into, so tensors that land in a host buffer keep the file type
+    const bool to_q8_0 = (flags & TENSOR_Q8_0_ON_LOAD) && t_meta.type == GGML_TYPE_F16 &&
+        t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 && ggml_is_contiguous(&t_meta);
+    if (to_q8_0) {
+        t_meta.type  = GGML_TYPE_Q8_0;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
+        for (int dim = 2; dim < GGML_MAX_DIMS; dim++) {
+            t_meta.nb[dim] = t_meta.nb[dim-1]*t_meta.ne[dim-1];
+        }
+    }
+
     ggml_backend_buffer_type_t buft = buft_for_tensor(&t_meta);
+    if (to_q8_0 && buft != nullptr && ggml_backend_buft_is_host(buft)) {
+        t_meta.type = cur->type;
+        std::copy(std::begin(cur->nb), std::end(cur->nb), std::begin(t_meta.nb));
+        buft = buft_for_tensor(&t_meta);
+    }
     if (buft == nullptr) {
         return nullptr;
     }
@@ -1725,6 +1747,14 @@ void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
 }
 
+void llama_model_loader::release_weight_pages(const llama_tensor_weight & w) const {
+    unmap_weight(w);
+#ifdef __linux__
+    // only the pages no process maps are dropped: those the tensor shares with its mapped neighbours stay
+    posix_fadvise(files.at(w.idx)->file_id(), w.offs, ggml_nbytes(w.tensor), POSIX_FADV_DONTNEED);
+#endif
+}
+
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
 
@@ -1894,6 +1924,28 @@ bool llama_model_loader::load_all_data(
             }
         }
 
+        if (cur->type != weight->tensor->type) {
+            // TENSOR_Q8_0_ON_LOAD: read the F16 rows, quantize them and upload the Q8_0 blocks
+            GGML_ASSERT(weight->tensor->type == GGML_TYPE_F16 && cur->type == GGML_TYPE_Q8_0 && !lazy.has(cur));
+            const size_t  n_file = ggml_nbytes(weight->tensor);
+            const int64_t nel    = ggml_nelements(cur);
+            std::vector<ggml_fp16_t> h(nel);
+            if (use_mmap) {
+                memcpy(h.data(), (const uint8_t *) mappings.at(weight->idx)->addr() + weight->offs, n_file);
+            } else {
+                const auto & file = files.at(weight->idx);
+                file->seek(weight->offs, SEEK_SET);
+                file->read_raw(h.data(), n_file);
+            }
+            std::vector<float> f(nel);
+            ggml_fp16_to_fp32_row(h.data(), f.data(), nel);
+            std::vector<uint8_t> q(ggml_nbytes(cur));
+            ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, ggml_nrows(cur), cur->ne[0], nullptr);
+            ggml_backend_tensor_set(cur, q.data(), 0, q.size());
+            size_done += n_file;
+            continue;
+        }
+
         size_t n_size = ggml_nbytes(cur);
 
         const bool from_mapping = use_mmap || lazy.has(cur);
@@ -1933,6 +1985,13 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // the data now lives in the tensor's own buffer (a device's, or a repacked host one): with 52 GB of
+                // host experts in 64 GB of RAM, the cached pages of these weights would push experts and lazily read
+                // rows out of the page cache
+                if (use_mmap && !check_tensors && !lmlocks && !lazy.has(cur)) {
+                    release_weight_pages(*weight);
+                    size_released += n_size;
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2058,6 +2117,10 @@ bool llama_model_loader::load_all_data(
 
     // check if this is the last call and do final cleanup
     if (size_done >= size_data) {
+        if (size_released > 0) {
+            LLAMA_LOG_INFO("%s: released the page cache of %.2f MiB of weights copied out of the mappings\n", __func__,
+                size_released / 1024.0 / 1024.0);
+        }
         // unmap offloaded tensors and metadata
         if (use_mmap) {
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {

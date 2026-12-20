@@ -7,14 +7,17 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-exl3-runtime.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <future>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -654,8 +657,9 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
-        if (cparams.moe_cache_size > 0 && !model.exl3.empty()) {
-            LLAMA_LOG_WARN("%s: the MoE cache does not support EXL3 experts, it is disabled\n", __func__);
+        if (!model.exl3.empty()) {
+            // EXL3 experts have their own runtime; upstream's MoE cache stays off
+            exl3 = llama_exl3_runtime::create(model, cparams, memory.get(), backend_ptrs, backend_buft);
         } else if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         } else if (llama_moe_cache::required(model)) {
@@ -692,6 +696,8 @@ llama_context::~llama_context() {
     synchronize();
 
     // the MoE cache reads its counters from the devices
+    // the EXL3 runtime uses the backends, which are members declared after it
+    exl3.reset();
     moe_cache.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
@@ -886,6 +892,15 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_alias_callback(sched.get(), [](ggml_backend_t backend, const ggml_tensor * src, const ggml_tensor * node, void * user_data) {
+        const auto & rt = static_cast<llama_context *>(user_data)->exl3;
+        return rt ? rt->alias(backend, src, node) : nullptr;
+    }, this);
+    ggml_backend_sched_set_buffer_realloc_callback(sched.get(), [](ggml_backend_buffer_t buffer, void * user_data) {
+        if (const auto & rt = static_cast<llama_context *>(user_data)->exl3) {
+            rt->retire_compute(buffer);
+        }
+    }, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -2138,14 +2153,19 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret,
+        const std::function<void()> & after_inputs) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    if (exl3) {
+        exl3->begin_ubatch(ubatch.n_tokens);
+    }
+
+    auto * res = get_gf_res_prev(ubatch.n_tokens);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2194,6 +2214,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    if (exl3) {
+        exl3->graph_allocated(sched.get(), ubatch.n_tokens);
+    }
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2207,17 +2231,96 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    if (after_inputs) {
+        after_inputs();
+    }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        if (exl3) {
+            exl3->graph_failed();
+        }
         ret = status;
         return nullptr;
+    }
+
+    if (exl3) {
+        try {
+            exl3->graph_done(res->get_gf());
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: EXL3 MoE cache step failed: %s\n", __func__, e.what());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+bool llama_context::ngram_lookahead_enabled() const {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_NGRAM_OVERLAP");
+        return !env || atoi(env) != 0;
+    }();
+    return enabled && model.exl3_ngram_bits && model.per_layer_tok_embd && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+}
+
+uint32_t llama_context::ngram_hint_history() const {
+    return ngram_lookahead_enabled() ? model.hparams.ple_ngram_size - 1 : 0;
+}
+
+void llama_context::set_ngram_hint(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
+        const llama_token * prev, uint32_t n_prev) {
+    ngram_hint = {};
+    if (!ngram_lookahead_enabled() || !tokens || !n_tokens || n_prev != ngram_hint_history() || (n_prev && !prev)) {
+        return;
+    }
+    const int32_t n_vocab = model.vocab.n_tokens();
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) {
+            return;
+        }
+    }
+    ngram_hint.seq_id = seq_id;
+    ngram_hint.pos    = pos;
+    ngram_hint.tokens.assign(tokens, tokens + std::min<uint32_t>(n_tokens, cparams.n_ubatch));
+    ngram_hint.prev.assign(prev, prev + n_prev);
+}
+
+void llama_context::ngram_lookahead_launch(llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, uint32_t n_tokens,
+        const llama_token * prev, uint32_t n_prev) {
+    static const size_t n_threads = [] {
+        const char * env = getenv("LLAMA_NGRAM_OVERLAP_THREADS");
+        return env ? (size_t) std::max(1, atoi(env)) : (size_t) 4;
+    }();
+    try {
+        // each token's predecessors, oldest first, as the n-gram input reads them from the KV cells
+        std::vector<llama_token> history(size_t(n_tokens)*n_prev);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            for (uint32_t j = 0; j < n_prev; ++j) {
+                const int64_t at = int64_t(i) + j - n_prev;
+                history[size_t(i)*n_prev + j] = at < 0 ? prev[at + n_prev] : tokens[at];
+            }
+        }
+        auto ahead = std::make_shared<llama_ngram_lookahead>();
+        ahead->ids.resize(size_t(n_tokens)*model.hparams.ple_n_heads);
+        model.get_ngram_indices(tokens, history.data(), n_tokens, ahead->ids.data());
+        const auto * weights = &model;
+        ahead->rows = std::async(std::launch::async, [weights, ids = ahead->ids] {
+            auto rows = std::make_shared<std::vector<ggml_fp16_t>>(ids.size()*weights->hparams.ple_head_dim);
+            weights->get_ngram_rows(ids.data(), ids.size(), rows->data(), rows->size(), n_threads);
+            return std::shared_ptr<const std::vector<ggml_fp16_t>>(std::move(rows));
+        }).share();
+        ngram_ahead     = std::move(ahead);
+        ngram_ahead_seq = seq_id;
+        ngram_ahead_pos = pos;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: n-gram lookahead failed: %s\n", __func__, e.what());
+        ngram_ahead = nullptr;
+    }
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2721,8 +2824,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // the n-gram lookahead: the caller's hint holds for this call only
+    const bool ngram_lookahead = ngram_lookahead_enabled();
+    const auto * ngram_hybrid = ngram_lookahead ? dynamic_cast<const llama_memory_hybrid_context *>(mctx.get()) : nullptr;
+    const ngram_hint_t hint = std::move(ngram_hint);
+    ngram_hint = {};
+
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        // a copy, which takes the n-gram rows gathered ahead of it
+        llama_ubatch ubatch = mctx->get_ubatch();
+        if (ngram_ahead && ubatch.n_tokens > 0 && ubatch.n_seq_id[0] == 1 && ubatch.seq_id[0][0] == ngram_ahead_seq &&
+                ubatch.pos[0] == ngram_ahead_pos) {
+            ubatch.ngram = std::move(ngram_ahead);
+        }
 
         // count the outputs in this ubatch
         {
@@ -2740,9 +2854,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        // once this ubatch's inputs are set, gather the n-gram rows of the next prefill ubatch while it computes: the next
+        // of this call, or after the last, the first of the caller's next call
+        std::function<void()> ngram_next;
+        if (ngram_lookahead && ubatch.token && !ubatch.is_mixed() && ubatch.n_seqs_unq == 1 && ubatch.n_tokens > 0) {
+            ngram_next = [&]() {
+                const uint32_t n_prev = ngram_hint_history();
+                const llama_seq_id seq = ubatch.seq_id[0][0];
+                const llama_pos    end = ubatch.pos[ubatch.n_tokens - 1] + 1;
+                const llama_ubatch * next = ngram_hybrid ? ngram_hybrid->get_next_ubatch() : nullptr;
+                if (next) {
+                    // the next ubatch continues this one: its first predecessors are this ubatch's last tokens
+                    if (next->token && !next->is_mixed() && next->n_tokens > 8 && next->n_seqs_unq == 1 &&
+                            next->seq_id[0][0] == seq && next->pos[0] == end && ubatch.n_tokens >= n_prev) {
+                        ngram_lookahead_launch(seq, end, next->token, next->n_tokens,
+                                ubatch.token + ubatch.n_tokens - n_prev, n_prev);
+                    }
+                } else if (hint.tokens.size() > 8 && hint.seq_id == seq && hint.pos == end && hint.prev.size() == n_prev) {
+                    ngram_lookahead_launch(seq, end, hint.tokens.data(), hint.tokens.size(), hint.prev.data(), n_prev);
+                }
+            };
+        }
+
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, ngram_next);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3316,8 +3452,10 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+// a batch of several tokens with outputs (an MTP draft step that also decodes the rows its last verify kept) gets an
+// arena of its own, so that the single-token steps after it rebuild their graph at the same addresses
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
+    return gf_res_prev[n_outputs == 0 ? 0 : (n_tokens > 1 ? 2 : 1)].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3479,6 +3617,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.exl3        =*/ exl3.get(),
     };
 }
 
@@ -3543,6 +3682,11 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    // host EXL3 experts
+    if (lctx->exl3 && lctx->exl3->copy(lctx->sched.get(), backend, src, dst, graph)) {
+        return true;
+    }
+
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
@@ -3555,9 +3699,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
-    const bool exl3 = node->op == GGML_OP_MUL_MAT_EXL3;
-    if ((!exl3 && node->op != GGML_OP_MUL_MAT_ID) ||
-        (node->src[0] != dst && (!exl3 || (node->src[2] != dst && node->src[3] != dst)))) {
+    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
     }
 
@@ -3566,10 +3708,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    const ggml_tensor * ids = node->src[exl3 ? 4 : 2];
-    if (!ids) {
-        return false;
-    }
+    const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;
     }
@@ -3622,7 +3761,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
         const size_t offset  = next*expert_size;
-        const size_t padding = !exl3 && last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
@@ -4617,6 +4756,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
+    if (exl3) {
+        for (const auto & [buft, size] : exl3->memory_breakdown()) {
+            ret[buft].context += size;
+        }
+    }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {
             ggml_backend_t             backend = backends[i].get();
@@ -4786,7 +4930,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch.n_tokens);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
@@ -5204,6 +5348,15 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
     ctx->synchronize();
 
     return ctx->get_embeddings_span(span);
+}
+
+void llama_set_ngram_hint(llama_context * ctx, llama_seq_id seq_id, llama_pos pos,
+        const llama_token * tokens, uint32_t n_tokens, const llama_token * prev, uint32_t n_prev) {
+    ctx->set_ngram_hint(seq_id, pos, tokens, n_tokens, prev, n_prev);
+}
+
+uint32_t llama_ngram_hint_history(const llama_context * ctx) {
+    return ctx->ngram_hint_history();
 }
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {

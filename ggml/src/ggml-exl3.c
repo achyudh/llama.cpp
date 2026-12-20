@@ -22,10 +22,61 @@
 #include "ggml-exl3.h"
 #include "ggml-impl.h"
 #include "gguf.h"
+#include "ggml-moe-resolve.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+bool ggml_moe_resolve_supported(const struct ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_MOE_RESOLVE || op->type != GGML_TYPE_I64 || op->ne[0] != 9 ||
+            op->ne[1] < 1 || op->ne[1] > 512 || ggml_n_dims(op) > 2 || !ggml_is_contiguous(op)) { return false; }
+    for (int i = 0; i < 6; ++i) {
+        if (!op->src[i] || !ggml_is_contiguous(op->src[i])) { return false; }
+    }
+    const struct ggml_tensor * ids = op->src[0], * ready = op->src[2], * history = op->src[3], * records = op->src[4];
+    const struct ggml_tensor * source_root = op->src[1]->view_src ? op->src[1]->view_src : op->src[1];
+    const struct ggml_tensor * dest_root = op->view_src ? op->view_src : op;
+    if (source_root == dest_root && op->src[1]->view_offs < op->view_offs + ggml_nbytes(op) &&
+            op->view_offs < op->src[1]->view_offs + ggml_nbytes(op->src[1])) { return false; }
+    return ids->type == GGML_TYPE_I32 && ids->ne[0] >= 1 && ids->ne[0] <= 10 && ids->ne[1] >= 1 && ids->ne[1] <= 8 &&
+        ids->ne[2] == 1 && ids->ne[3] == 1 && op->src[1]->type == GGML_TYPE_I64 && ggml_are_same_shape(op, op->src[1]) &&
+        ready->type == GGML_TYPE_I64 && ready->ne[0] == 10 && ready->ne[1] == GGML_MOE_RESOLVE_MAX_IDS + 1 && ggml_n_dims(ready) <= 2 &&
+        history->type == GGML_TYPE_I64 && history->ne[0] == 3 && history->ne[1] == op->ne[1] && ggml_n_dims(history) <= 2 &&
+        records->type == GGML_TYPE_I32 && ggml_nelements(records) == GGML_MOE_RESOLVE_RECORDS &&
+        op->src[5]->type == GGML_TYPE_I64 && ggml_are_same_shape(op, op->src[5]);
+}
+
+struct ggml_tensor * ggml_moe_resolve(struct ggml_context * ctx, struct ggml_tensor * ids,
+        struct ggml_tensor * sources, struct ggml_tensor * ready, struct ggml_tensor * history,
+        struct ggml_tensor * records, struct ggml_tensor * destinations) {
+    if (!ctx || !destinations) { return NULL; }
+    struct ggml_tensor * op = ggml_view_tensor(ctx, destinations);
+    op->op = GGML_OP_MOE_RESOLVE;
+    op->src[0] = ids; op->src[1] = sources; op->src[2] = ready;
+    op->src[3] = history; op->src[4] = records; op->src[5] = destinations;
+    return ggml_moe_resolve_supported(op) ? op : NULL;
+}
+
+bool ggml_moe_resolve_compute(struct ggml_tensor * op) {
+    if (!ggml_moe_resolve_supported(op)) { return false; }
+    const int32_t * ids = op->src[0]->data;
+    const int64_t * ready = op->src[2]->data, * history = op->src[3]->data;
+    int32_t * records = op->src[4]->data;
+    int64_t * dst = op->data;
+    memset(dst, 0, ggml_nbytes(op));
+    for (int i = 0; i < GGML_MOE_RESOLVE_RECORDS; ++i) { records[i] = -1; }
+    memcpy(records, ids, ggml_nbytes(op->src[0]));
+    memcpy(records + 161, ready + 2, 2*sizeof(int64_t));
+    memset(records + 165, 0, sizeof(int64_t));
+    records[160] = ready[0] < 0 || ready[0] > GGML_MOE_RESOLVE_MAX_IDS || (ready[1] != 0 && ready[1] != 8) ? 1 :
+        ggml_moe_resolve_select(ids, ggml_nelements(op->src[0]), op->ne[1], history, ready[0], ready[1], records + 80);
+    if (records[160]) { return true; }
+    for (int i = 0; i < ready[0]; ++i) {
+        if (records[80+i] >= 0) { memcpy(dst + 9*records[80+i], ready + 10*(i+1), 9*sizeof(int64_t)); }
+    }
+    return true;
+}
 
 size_t ggml_exl3_tile_size(int bits_x2) {
     if (bits_x2 < 2 || bits_x2 > 16 || ((bits_x2 & 1) && bits_x2 > 7)) {
@@ -69,6 +120,50 @@ bool ggml_exl3_decode_ngram_row(const void * packed, size_t packed_bytes, int bi
         }
         const float value = ggml_fp16_to_fp32(ggml_exl3_mul1(state));
         dst[i] = ggml_fp32_to_fp16(fmaf(value, scale, ggml_fp16_to_fp32(bias[i])));
+    }
+    return true;
+}
+
+bool ggml_exl3_decode_embd_row(const void * packed, size_t packed_bytes, int bits, int groups,
+                               const ggml_fp16_t * signs, float * dst, size_t dst_elements) {
+    enum { dim = 256 };
+    const size_t group_bytes = ggml_exl3_ngram_row_size(bits, dim);
+    if (!packed || !signs || !dst || !group_bytes || groups <= 0 || packed_bytes != group_bytes * (size_t) groups ||
+        dst_elements == 0 || dst_elements > (size_t) groups * dim) {
+        return false;
+    }
+    float v[dim];
+    for (int g = 0; g < groups && (size_t) g * dim < dst_elements; ++g) {
+        const uint8_t * src = (const uint8_t *) packed + group_bytes * (size_t) g;
+        const float scale = ggml_fp16_to_fp32((ggml_fp16_t) (src[0] | (src[1] << 8)));
+        for (int i = 0; i < dim; ++i) {
+            uint16_t state = 0;
+            if (bits == 8) {
+                state = src[2+i] | (src[2+(i+dim-1)%dim] << 8);
+            } else {
+                for (int m = 0; m < 16; ++m) {
+                    const int pos = (i - m / bits + dim) % dim;
+                    const int bit = pos * bits + m % bits;
+                    state |= ((src[2 + bit / 8] >> (bit & 7)) & 1) << m;
+                }
+            }
+            v[i] = ggml_fp16_to_fp32(ggml_exl3_mul1(state)) * scale;
+        }
+        // in-place butterflies over pairs (j, j + h) of each 2h block, as ExLlamaV3's hadamard_rotate
+        for (int h = 1; h < dim; h *= 2) {
+            for (int b = 0; b < dim; b += 2 * h) {
+                for (int j = b; j < b + h; ++j) {
+                    const float a = v[j], c = v[j + h];
+                    v[j] = a + c;
+                    v[j + h] = a - c;
+                }
+            }
+        }
+        const size_t n = dst_elements - (size_t) g * dim < (size_t) dim ? dst_elements - (size_t) g * dim : (size_t) dim;
+        for (size_t i = 0; i < n; ++i) {
+            const float x = v[i] * (1.0f / 16.0f) * ggml_fp16_to_fp32(signs[(size_t) g * dim + i]);
+            dst[(size_t) g * dim + i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x));
+        }
     }
     return true;
 }
@@ -278,15 +373,84 @@ struct ggml_tensor * ggml_mul_mat_exl3(struct ggml_context * ctx, struct ggml_te
     return out;
 }
 
+static bool ggml_exl3_slots_valid(const struct ggml_tensor * slots) {
+    return slots->type == GGML_TYPE_I64 && slots->ne[0] == 3 && slots->ne[1] >= 1 && slots->ne[1] <= INT32_MAX &&
+        slots->ne[2] == 1 && slots->ne[3] == 1 && slots->nb[0] == sizeof(int64_t) &&
+        slots->nb[1] % sizeof(int64_t) == 0 && slots->nb[1] >= 3*sizeof(int64_t);
+}
+
+// the rates whose fills while decoding have a device kernel: K3.5/K4 and K5..K8
+static bool ggml_exl3_readthrough_rate(int bits_x2) {
+    return bits_x2 == 7 || bits_x2 == 8 || bits_x2 == 10 || bits_x2 == 12 || bits_x2 == 14 || bits_x2 == 16;
+}
+
 bool ggml_exl3_op_supported(const struct ggml_tensor * op) {
-    return op && op->op == GGML_OP_MUL_MAT_EXL3 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+    // src[7]: the up input of a SwiGLU input, gate in src[1] (ggml_exl3_set_swiglu)
+    if (op && op->src[7] && (!op->src[1] || !op->src[4] || op->ne[2] <= 8 || op->src[7]->type != GGML_TYPE_F32 ||
+            op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op->src[7]) ||
+            !ggml_are_same_shape(op->src[1], op->src[7]))) {
+        return false;
+    }
+    if (op && (op->src[5] || op->src[6])) {
+        if (!op->src[0] || !op->src[2] || !op->src[3] || !op->src[4] || !op->src[5] ||
+            !ggml_exl3_slots_valid(op->src[5])) {
+            return false;
+        }
+        if (op->src[6] && (!ggml_exl3_slots_valid(op->src[6]) || op->src[6]->nb[1]/sizeof(int64_t) > INT32_MAX ||
+                op->src[6]->ne[1] != op->src[5]->ne[1] ||
+                op->ne[2] > 8 || ggml_get_op_params_i32(op, 1) != 1 ||
+                !ggml_exl3_readthrough_rate(ggml_get_op_params_i32(op, 0)))) {
+            return false;
+        }
+    }
+    return op && op->op == GGML_OP_MUL_MAT_EXL3 &&
+        (ggml_get_op_params_i32(op, 1) == 0 || ggml_get_op_params_i32(op, 1) == 1) && op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
         ggml_exl3_inputs_valid(op->src[0], op->src[2], op->src[3], op->src[1], op->src[4], ggml_get_op_params_i32(op, 0)) &&
         op->ne[0] == op->src[3]->ne[0] && op->ne[1] == (op->src[4] ? op->src[4]->ne[0] : op->src[1]->ne[1]) &&
         op->ne[2] == (op->src[4] ? op->src[4]->ne[1] : 1) && op->ne[3] == 1;
 }
 
+bool ggml_exl3_set_swiglu(struct ggml_tensor * op, struct ggml_tensor * gate, struct ggml_tensor * up) {
+    if (!ggml_exl3_op_supported(op) || !op->src[4] || op->ne[2] <= 8 || op->src[7] || !gate || !up ||
+            gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || !ggml_is_contiguous(gate) || !ggml_is_contiguous(up) ||
+            !ggml_are_same_shape(gate, op->src[1]) || !ggml_are_same_shape(up, gate)) {
+        return false;
+    }
+    op->src[1] = gate;
+    op->src[7] = up;
+    return true;
+}
+
+bool ggml_exl3_set_cache_order(struct ggml_tensor * op) {
+    if (!ggml_exl3_op_supported(op) || !op->src[4]) { return false; }
+    ggml_set_op_params_i32(op, 1, 1);
+    return true;
+}
+
+bool ggml_exl3_set_slots(struct ggml_tensor * op, struct ggml_tensor * slots) {
+    if (!ggml_exl3_op_supported(op) || !op->src[4] || op->src[5] || !slots || slots->type != GGML_TYPE_I64 ||
+        slots->ne[0] != 3 || slots->ne[1] < 1 || slots->ne[1] > INT32_MAX || slots->ne[2] != 1 || slots->ne[3] != 1 ||
+        slots->nb[0] != sizeof(int64_t) || slots->nb[1] % sizeof(int64_t) || slots->nb[1] < 3*sizeof(int64_t)) {
+        return false;
+    }
+    op->src[5] = slots;
+    return true;
+}
+
+bool ggml_exl3_set_readthrough(struct ggml_tensor * op, struct ggml_tensor * destinations) {
+    if (!ggml_exl3_op_supported(op) || !op->src[5] || op->src[6] || !destinations ||
+            !ggml_exl3_slots_valid(destinations) || destinations->nb[1]/sizeof(int64_t) > INT32_MAX ||
+            destinations->ne[1] != op->src[5]->ne[1] || op->ne[2] > 8 ||
+            ggml_get_op_params_i32(op, 1) != 1 ||
+            !ggml_exl3_readthrough_rate(ggml_get_op_params_i32(op, 0))) {
+        return false;
+    }
+    op->src[6] = destinations;
+    return true;
+}
+
 bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
-    if (!ggml_exl3_op_supported(op) || ith < 0 || nth <= 0 || ith >= nth) {
+    if (!ggml_exl3_op_supported(op) || op->src[6] || ith < 0 || nth <= 0 || ith >= nth) {
         return false;
     }
     if (ggml_is_empty(op)) {
@@ -295,7 +459,7 @@ bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
     if (!op->data) {
         return false;
     }
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 8; ++i) {
         if (op->src[i] && !op->src[i]->data) {
             return false;
         }
@@ -312,12 +476,14 @@ bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
     }
     const int32_t * selected = ids->data;
     const size_t slots = ids->ne[0], total = (size_t) ids->ne[0] * ids->ne[1];
+    const struct ggml_tensor * table = op->src[5];
+    const int64_t experts = table ? table->ne[1] : p->ne[2];
     for (size_t i = 0; i < total; ++i) {
-        if (selected[i] < 0 || selected[i] >= p->ne[2]) {
+        if (selected[i] < 0 || selected[i] >= experts) {
             return false;
         }
     }
-    size_t * counts = calloc((size_t) p->ne[2], sizeof(size_t));
+    size_t * counts = calloc((size_t) experts, sizeof(size_t));
     if (!counts) { return false; }
     size_t active = 0;
     for (size_t i = 0; i < total; ++i) { active += counts[selected[i]]++ == 0; }
@@ -325,7 +491,7 @@ bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
     if (t0 == t1) { free(counts); return true; }
     bool ok = true;
     size_t item = 0;
-    for (int64_t expert = 0; ok && expert < p->ne[2] && item < t1; ++expert) {
+    for (int64_t expert = 0; ok && expert < experts && item < t1; ++expert) {
         const size_t count = counts[expert];
         if (!count) { continue; }
         const size_t first = item;
@@ -345,11 +511,25 @@ bool ggml_exl3_compute_forward_part(struct ggml_tensor * op, int ith, int nth) {
         for (size_t i = 0; i < total; ++i) {
             if (selected[i] != expert) { continue; }
             const size_t input = i / slots * x->ne[1] + i % slots % x->ne[1];
-            memcpy(gathered + row++ * matrix.ne0, (const float *) x->data + input * matrix.ne0, matrix.ne0 * sizeof(float));
+            float * dst = gathered + row++ * matrix.ne0;
+            const float * gate = (const float *) x->data + input * matrix.ne0;
+            if (op->src[7]) {
+                const float * up = (const float *) op->src[7]->data + input * matrix.ne0;
+                for (int64_t j = 0; j < matrix.ne0; ++j) { dst[j] = (gate[j] / (1.0f + expf(-gate[j]))) * up[j]; }
+            } else {
+                memcpy(dst, gate, matrix.ne0 * sizeof(float));
+            }
         }
-        matrix.packed = (const uint8_t *) p->data + expert * p->nb[2];
-        matrix.suh = (const ggml_fp16_t *) su->data + expert * matrix.ne0;
-        matrix.svh = (const ggml_fp16_t *) sv->data + expert * matrix.ne1;
+        if (table) {
+            const int64_t * slot = (const int64_t *) ((const char *) table->data + expert * table->nb[1]);
+            matrix.packed = (const void *) (intptr_t) slot[0];
+            matrix.suh = (const ggml_fp16_t *) (intptr_t) slot[1];
+            matrix.svh = (const ggml_fp16_t *) (intptr_t) slot[2];
+        } else {
+            matrix.packed = (const uint8_t *) p->data + expert * p->nb[2];
+            matrix.suh = (const ggml_fp16_t *) su->data + expert * matrix.ne0;
+            matrix.svh = (const ggml_fp16_t *) sv->data + expert * matrix.ne1;
+        }
         ok = ggml_exl3_mul_mat_cols(&matrix, count, gathered, nx, result, ny, b0 * 128, b1 * 128);
         if (ok) {
             row = 0;

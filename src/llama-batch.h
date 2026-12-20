@@ -13,6 +13,15 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <future>
+
+// rows of the EXL3 n-gram table gathered ahead of a ubatch (llama_context's n-gram lookahead): ids are the table rows
+// of its first tokens, in the order the n-gram input computes them; the input takes the rows only if its own ids are a
+// prefix of these, and gathers them itself otherwise
+struct llama_ngram_lookahead {
+    std::vector<int32_t> ids;
+    std::shared_future<std::shared_ptr<const std::vector<ggml_fp16_t>>> rows; // ple_head_dim values per id
+};
 
 // keep this struct lightweight
 struct llama_ubatch {
@@ -95,6 +104,9 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // n-gram rows gathered ahead of this ubatch, if any
+    std::shared_ptr<const llama_ngram_lookahead> ngram;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()

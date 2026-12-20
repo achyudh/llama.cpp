@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include "test-moe-resolve.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -200,6 +201,217 @@ static void projection(const char * bank, const char * input, const char * prefi
 }
 
 // Grouped pairs against separate graphs; the flag is set here because without it both sides run separately.
+static void split_bank_projection(bool slot_order = false, bool readthrough = false) {
+    auto * backend = ggml_backend_cuda_init(0);
+    assert(backend);
+    bool exact = true;
+    for (int k : slot_order ? std::vector<int>{640, 2560} : std::vector<int>{128}) {
+        for (int rate : {7, 8, 10, 12, 14, 16}) {
+            for (int rows : readthrough ? std::vector<int>{1, 2, 4, 5, 8} : slot_order ? std::vector<int>{1, 2, 3, 4, 5, 6, 8, 16, 32} : std::vector<int>{1, 2, 3, 4, 5, 8, 16, 32}) {
+                const int experts = slot_order ? 12 : 5, used = slot_order ? 10 : 4, base_count = slot_order ? 5 : 2;
+                auto * ctx = ggml_init({4*1024*1024, nullptr, true});
+                auto make_bank = [&](int count) {
+                    ggml_exl3_bundle b{};
+                    b.packed = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, k/16*(256/16)*ggml_exl3_tile_size(rate)/2, 1, count);
+                    b.suh = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, k, 1, count);
+                    b.svh = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 256, 1, count);
+                    return b;
+                };
+                auto full = make_bank(experts), rebased = make_bank(experts), base = make_bank(base_count), extra = make_bank(experts - base_count);
+                auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, used, rows);
+                auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, rows);
+                auto * ordinary = ggml_mul_mat_exl3(ctx, full.packed, full.suh, full.svh, x, ids, rate);
+                auto * mapped_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, rows);
+                auto * permuted = ggml_mul_mat_exl3(ctx, rebased.packed, rebased.suh, rebased.svh, x, mapped_ids, rate);
+                auto * split = ggml_mul_mat_exl3(ctx, base.packed, base.suh, base.svh, x, mapped_ids, rate);
+                // the base and extension banks behind one slot table, as a MoE cache with a borrowed extension
+                auto * table = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 3, experts);
+                assert(ggml_exl3_set_slots(split, table));
+                for (auto * op : {ordinary, permuted, split}) { assert(ggml_exl3_set_cache_order(op)); }
+                auto fill_bank = readthrough ? make_bank(experts) : ggml_exl3_bundle{};
+                ggml_tensor * destinations = nullptr;
+                if (readthrough) {
+                    auto * root = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, 9, experts);
+                    destinations = ggml_view_2d(ctx, root, 3, experts, root->nb[1], 3*sizeof(int64_t));
+                    assert(ggml_exl3_set_readthrough(split, destinations));
+                }
+                auto * gfull = ggml_new_graph(ctx), * gsplit = ggml_new_graph(ctx), * gmapped = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gfull, ordinary); ggml_build_forward_expand(gmapped, permuted); ggml_build_forward_expand(gsplit, split);
+                auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                assert(buffer && ggml_backend_dev_supports_op(ggml_backend_get_device(backend), split));
+                {
+                    std::vector<int64_t> addresses(3*experts);
+                    for (int s = 0; s < experts; ++s) {
+                        const auto & b = s < base_count ? base : extra;
+                        const int local = s < base_count ? s : s - base_count;
+                        const ggml_tensor * parts[3] = {b.packed, b.suh, b.svh};
+                        for (int c = 0; c < 3; ++c) { addresses[3*s + c] = (int64_t) (intptr_t) ((const char *) parts[c]->data + size_t(local)*parts[c]->nb[2]); }
+                    }
+                    ggml_backend_tensor_set(table, addresses.data(), 0, ggml_nbytes(table));
+                }
+                for (auto banks : {std::array<ggml_tensor *, 4>{full.packed, base.packed, extra.packed, rebased.packed},
+                                   std::array<ggml_tensor *, 4>{full.suh, base.suh, extra.suh, rebased.suh},
+                                   std::array<ggml_tensor *, 4>{full.svh, base.svh, extra.svh, rebased.svh}}) {
+                    std::vector<uint8_t> raw(ggml_nbytes(banks[0]));
+                    if (banks[0]->type == GGML_TYPE_I16) {
+                        for (size_t i = 0; i < raw.size(); ++i) { raw[i] = uint8_t(i*23+i/317); }
+                    } else {
+                        for (size_t i = 0; i < raw.size()/2; ++i) {
+                            const auto v = ggml_fp32_to_fp16(float(int(i%11)-5)/8);
+                            std::memcpy(raw.data()+i*2, &v, 2);
+                        }
+                    }
+                    ggml_backend_tensor_set(banks[0], raw.data(), 0, raw.size());
+                    std::vector<uint8_t> reordered(raw.size());
+                    for (int expert = 0; expert < experts; ++expert) {
+                        const int slot = slot_order ? experts - 1 - expert : expert;
+                        std::memcpy(reordered.data() + slot*banks[0]->nb[2], raw.data() + expert*banks[0]->nb[2], banks[0]->nb[2]);
+                    }
+                    ggml_backend_tensor_set(banks[3], reordered.data(), 0, reordered.size());
+                    ggml_backend_tensor_set(banks[1], reordered.data(), 0, ggml_nbytes(banks[1]));
+                    ggml_backend_tensor_set(banks[2], reordered.data()+ggml_nbytes(banks[1]), 0, ggml_nbytes(banks[2]));
+                }
+                if (readthrough) {
+                    std::vector<int64_t> addresses(9*experts);
+                    const ggml_tensor * parts[] = {fill_bank.packed, fill_bank.suh, fill_bank.svh};
+                    for (int e = 0; e < experts; e += 2) {
+                        for (int ip = 0; ip < 3; ++ip) { addresses[9*e+3+ip] = (int64_t) (intptr_t) ((char *) parts[ip]->data + e*parts[ip]->nb[2]); }
+                    }
+                    ggml_backend_tensor_set(destinations->view_src, addresses.data(), 0, addresses.size()*sizeof(int64_t));
+                }
+                std::vector<float> input(ggml_nelements(x)), expected(ggml_nelements(ordinary)), actual(expected.size());
+                std::vector<int32_t> selected(ggml_nelements(ids)), mapped(selected.size());
+                for (int pass = 0; pass < 8; ++pass) {
+                    for (size_t i = 0; i < input.size(); ++i) { input[i] = float(int((i+pass)%19)-9)/16; }
+                    for (size_t i = 0; i < selected.size(); ++i) { selected[i] = pass == 1 ? 0 : pass == 2 ? experts - 1 : int((i*7+pass)%experts); }
+                    if (pass == 4) { selected[0] = -1; }
+                    if (pass == 5) { selected[0] = experts; }
+                    if (pass == 6) { std::fill(selected.begin(), selected.end(), -1); }
+                    if (pass == 7) { std::fill(selected.begin(), selected.end(), experts); }
+                    for (size_t i = 0; i < selected.size(); ++i) { mapped[i] = slot_order && selected[i] >= 0 && selected[i] < experts ? experts - 1 - selected[i] : selected[i]; }
+                    ggml_backend_tensor_set(mapped_ids, mapped.data(), 0, ggml_nbytes(mapped_ids));
+                    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+                    ggml_backend_tensor_set(ids, selected.data(), 0, ggml_nbytes(ids));
+                    assert(ggml_backend_graph_compute(backend, gfull) == GGML_STATUS_SUCCESS);
+                    assert(ggml_backend_graph_compute(backend, gmapped) == GGML_STATUS_SUCCESS);
+                    if (readthrough) {
+                        for (auto * part : {fill_bank.packed, fill_bank.suh, fill_bank.svh}) {
+                            std::vector<uint8_t> empty(ggml_nbytes(part), 0xa5);
+                            ggml_backend_tensor_set(part, empty.data(), 0, empty.size());
+                        }
+                    }
+                    assert(ggml_backend_graph_compute(backend, gsplit) == GGML_STATUS_SUCCESS);
+                    if (readthrough) {
+                        const ggml_tensor * sources[] = {rebased.packed, rebased.suh, rebased.svh};
+                        const ggml_tensor * targets[] = {fill_bank.packed, fill_bank.suh, fill_bank.svh};
+                        for (int ip = 0; ip < 3; ++ip) {
+                            std::vector<uint8_t> source(ggml_nbytes(sources[ip])), target(ggml_nbytes(targets[ip]));
+                            ggml_backend_tensor_get(sources[ip], source.data(), 0, source.size());
+                            ggml_backend_tensor_get(targets[ip], target.data(), 0, target.size());
+                            const size_t stride = targets[ip]->nb[2];
+                            for (int e = 0; e < experts; ++e) {
+                                const bool filled = e%2 == 0 && std::find(mapped.begin(), mapped.end(), e) != mapped.end();
+                                for (size_t j = 0; j < stride; ++j) { assert(target[e*stride+j] == (filled ? source[e*stride+j] : 0xa5)); }
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_get(ordinary, expected.data(), 0, ggml_nbytes(ordinary));
+                    ggml_backend_tensor_get(split, actual.data(), 0, ggml_nbytes(split));
+                    std::vector<float> relocated(actual.size());
+                    ggml_backend_tensor_get(permuted, relocated.data(), 0, ggml_nbytes(permuted));
+                    assert(std::memcmp(relocated.data(), actual.data(), ggml_nbytes(split)) == 0);
+                    size_t changed = 0;
+                    float max_delta = 0;
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        changed += std::memcmp(&expected[i], &actual[i], sizeof(float)) != 0;
+                        max_delta = std::max(max_delta, std::abs(expected[i] - actual[i]));
+                    }
+                    if (changed) {
+                        std::printf("slot order: k=%d rate=%d rows=%d pass=%d changed=%zu/%zu max_delta=%g\n", k, rate, rows, pass, changed, expected.size(), max_delta);
+                        exact = false;
+                    }
+                }
+                ggml_backend_buffer_free(buffer); ggml_free(ctx);
+            }
+        }
+    }
+    ggml_backend_free(backend);
+    std::fflush(stdout);
+    assert(exact);
+    std::puts("split EXL3 banks: exact GEMV/GEMM, changing captured routes and invalid-ID bounds");
+}
+
+static void grouped_projections() {
+    setenv("GGML_CUDA_EXL3_GROUP_PAIR", "1", 1);
+    setenv("GGML_CUDA_EXL3_UNEQUAL_PAIR", "1", 1);
+    auto * backend = ggml_backend_cuda_init(0);
+    assert(backend);
+    for (int rate : {7, 8, 10, 12, 14}) {
+        for (int rows : {1, 2, 3, 4, 5, 6}) {
+            for (int control = 0; control < 5; ++control) {
+                auto * ctx = ggml_init({4*1024*1024, nullptr, true});
+                auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, rows);
+                auto * other = control == 1 ? ggml_dup_tensor(ctx, input) : input;
+                std::array<ggml_tensor *, 2> outputs;
+                std::vector<ggml_tensor *> parts;
+                for (int bank = 0; bank < 2; ++bank) {
+                    const int bits = control == 2 && bank ? (rate == 7 ? 8 : 7) : rate;
+                    const int n = bank && control == 3 ? 128 : bank && control == 4 ? 512 : 256;
+                    auto * p = ggml_new_tensor_1d(ctx, GGML_TYPE_I16, 16*(n/16)*ggml_exl3_tile_size(bits)/2);
+                    auto * su = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 256);
+                    auto * sv = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n);
+                    parts.insert(parts.end(), {p, su, sv});
+                    auto * x = ggml_reshape_2d(ctx, bank ? other : input, 256, rows);
+                    outputs[bank] = ggml_mul_mat_exl3(ctx, p, su, sv, x, nullptr, bits);
+                }
+                auto * combined = ggml_new_graph(ctx);
+                std::array<ggml_cgraph *, 2> separate;
+                for (int bank = 0; bank < 2; ++bank) {
+                    separate[bank] = ggml_new_graph(ctx);
+                    ggml_build_forward_expand(separate[bank], outputs[bank]);
+                    ggml_build_forward_expand(combined, outputs[bank]);
+                }
+                auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                assert(buffer);
+                for (size_t i = 0; i < parts.size(); ++i) {
+                    auto * t = parts[i];
+                    std::vector<uint8_t> bytes(ggml_nbytes(t));
+                    if (t->type == GGML_TYPE_I16) {
+                        for (size_t j = 0; j < bytes.size(); ++j) { bytes[j] = uint8_t(j*23 + j/317 + i); }
+                    } else {
+                        for (size_t j = 0; j < bytes.size()/2; ++j) {
+                            const auto v = ggml_fp32_to_fp16(float(int((j + i)%11) - 5)/8);
+                            std::memcpy(bytes.data() + j*2, &v, 2);
+                        }
+                    }
+                    ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+                }
+                for (int pass = 0; pass < 3; ++pass) {
+                    std::vector<float> x(256*rows), expected(ggml_nelements(outputs[0]) + ggml_nelements(outputs[1])), actual(expected.size());
+                    for (size_t j = 0; j < x.size(); ++j) { x[j] = pass == 1 ? -0.0f : std::ldexp(float(int(j%19) - 9), int((j + pass)%8) - 10); }
+                    ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
+                    if (other != input) {
+                        for (auto & v : x) { v = -v; }
+                        ggml_backend_tensor_set(other, x.data(), 0, ggml_nbytes(other));
+                    }
+                    for (int bank = 0; bank < 2; ++bank) {
+                        assert(ggml_backend_graph_compute(backend, separate[bank]) == GGML_STATUS_SUCCESS);
+                        ggml_backend_tensor_get(outputs[bank], expected.data() + (bank ? ggml_nelements(outputs[0]) : 0), 0, ggml_nbytes(outputs[bank]));
+                    }
+                    assert(ggml_backend_graph_compute(backend, combined) == GGML_STATUS_SUCCESS);
+                    for (int bank = 0; bank < 2; ++bank) { ggml_backend_tensor_get(outputs[bank], actual.data() + (bank ? ggml_nelements(outputs[0]) : 0), 0, ggml_nbytes(outputs[bank])); }
+                    for (float v : actual) { assert(std::isfinite(v)); }
+                    assert(std::memcmp(actual.data(), expected.data(), actual.size()*sizeof(float)) == 0);
+                }
+                ggml_backend_buffer_free(buffer);
+                ggml_free(ctx);
+            }
+        }
+    }
+    ggml_backend_free(backend);
+    std::puts("grouped projections: exact equal/unequal outputs, distinct input/rate and wide-row fallbacks");
+}
+
 int main(int argc, char ** argv) {
     CUDA_CHECK(cudaSetDevice(0));
     hipDeviceProp_t prop;
@@ -208,8 +420,19 @@ int main(int argc, char ** argv) {
     int wall_clock_khz = 0;
     CUDA_CHECK(hipDeviceGetAttribute(&wall_clock_khz, hipDeviceAttributeWallClockRate, 0));
     std::printf("gpu_wall_clock_khz=%d\n", wall_clock_khz);
-    if (argc == 3 && std::strcmp(argv[1], "--codec") == 0) { codec(argv[2]); }
+    if (argc == 2 && std::strcmp(argv[1], "--resolver") == 0) {
+        ggml_backend_load_all();
+        auto * backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+        assert(backend);
+        test_moe_resolve(backend);
+        ggml_backend_free(backend);
+    }
+    else if (argc == 2 && std::strcmp(argv[1], "--grouped") == 0) { grouped_projections(); }
+    else if (argc == 2 && std::strcmp(argv[1], "--split-banks") == 0) { split_bank_projection(); }
+    else if (argc == 2 && std::strcmp(argv[1], "--readthrough") == 0) { split_bank_projection(true, true); }
+    else if (argc == 2 && std::strcmp(argv[1], "--slot-order") == 0) { split_bank_projection(true); }
+    else if (argc == 3 && std::strcmp(argv[1], "--codec") == 0) { codec(argv[2]); }
     else if (argc == 5) { projection(argv[2], argv[3], argv[4]); }
-    else { std::fprintf(stderr, "usage: %s --codec FIXTURE | --bundle BANK INPUT OUTPUT_PREFIX\n", argv[0]); return 1; }
+    else { std::fprintf(stderr, "usage: %s --resolver | --grouped | --split-banks | --readthrough | --slot-order | --codec FIXTURE | --bundle BANK INPUT OUTPUT_PREFIX\n", argv[0]); return 1; }
     return 0;
 }

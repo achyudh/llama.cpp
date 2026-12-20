@@ -2220,6 +2220,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    load_tensors_exl3_gdn();
 
     return true;
 }

@@ -30,6 +30,9 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-dsv4.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-cache-exl3.cpp
+    llama-expert-stream.cpp
+    llama-exl3-runtime.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

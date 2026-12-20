@@ -588,10 +588,12 @@ static void ggml_cuda_op_gated_delta_net_t(
         return;
     }
 
+    // the chunked kernel's scratch follows dst (ggml_cuda_gated_delta_net_get_alloc_size)
+    void * mma_scratch = (char *) dst->data + GGML_PAD(ggml_nbytes(dst), 256);
     if (!src_pend) {
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+        if (ggml_cuda_gdn_mma_launch(mma_scratch, ctx.device, args, stream)) {
             return;
         }
     } else if (!rep.keep && rep.st[0] == nullptr) {
@@ -604,7 +606,7 @@ static void ggml_cuda_op_gated_delta_net_t(
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+            ggml_cuda_gdn_mma_launch(mma_scratch, ctx.device, args, stream);
             return;
         }
     }
@@ -644,6 +646,12 @@ static void ggml_cuda_op_gated_delta_net_impl(
         default:
             GGML_ABORT("unsupported type %s", ggml_type_name(dst->src[0]->type));
     }
+}
+
+size_t ggml_cuda_gated_delta_net_get_alloc_size(int device, const ggml_tensor * dst) {
+    const size_t scratch = dst->src[0]->type == GGML_TYPE_F32 ?
+        ggml_cuda_gdn_mma_scratch_size(device, ggml_cuda_gdn_mma_args_from_tensor<float>(dst)) : 0;
+    return scratch > 0 ? GGML_PAD(ggml_nbytes(dst), 256) + scratch : ggml_nbytes(dst);
 }
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "common.cuh"
+#include "graph-levels.cuh"
 
 #include <array>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
@@ -184,6 +186,9 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // routed EXL3 outputs written as FP16 for the fused MoE reduction that reads them (GGML_CUDA_EXL3_F16_EXPERTS)
+    std::unordered_set<const ggml_tensor *> exl3_f16_out;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -193,6 +198,8 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    ggml_cuda_graph_levels graph_levels;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
@@ -252,6 +259,7 @@ struct ggml_backend_cuda_context {
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
+        graph_levels.exclude(); // cuBLAS has a workspace of its own
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));

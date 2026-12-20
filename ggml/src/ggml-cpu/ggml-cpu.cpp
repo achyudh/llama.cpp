@@ -451,6 +451,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
         case GGML_OP_MUL_MAT_EXL3:
             return ggml_exl3_op_supported(op);
+        case GGML_OP_MOE_RESOLVE:
+            return ggml_moe_resolve_supported(op);
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return

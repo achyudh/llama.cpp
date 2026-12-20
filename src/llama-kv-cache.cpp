@@ -80,9 +80,10 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   host_mapped) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer), host_mapped(host_mapped),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -162,6 +163,10 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    if (host_mapped && (other || share || !is_mla)) {
+        throw std::runtime_error("Mapped host storage requires an independent K-only cache");
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -216,6 +221,15 @@ llama_kv_cache::llama_kv_cache(
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
+
+            if (host_mapped && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                using mapped_buft_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+                const auto get_mapped = (mapped_buft_fn) ggml_backend_reg_get_proc_address(
+                    ggml_backend_dev_backend_reg(dev), "ggml_backend_host_mapped_buffer_type");
+                if (!get_mapped || !(buft = get_mapped(dev))) {
+                    throw std::runtime_error("Backend does not support mapped host cache storage");
+                }
+            }
 
             dev_name = ggml_backend_dev_name(dev);
         }
@@ -421,7 +435,38 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     }
 }
 
+std::vector<ggml_tensor *> llama_kv_cache::lending_storage() const {
+    std::vector<ggml_tensor *> result;
+    if (n_stream != 1 || v_trans || n_swa || is_indexer || other) {
+        return result;
+    }
+    for (const auto & layer : layers) {
+        for (auto * t : {layer.k, layer.v}) {
+            if (!t || t->view_src || !ggml_is_contiguous(t) || t->ne[1] != get_size() || t->ne[2] != 1 || t->ne[3] != 1) {
+                return {};
+            }
+            result.push_back(t);
+        }
+    }
+    return result;
+}
+
+void llama_kv_cache::set_lending_claim(std::function<void(uint32_t)> claim) {
+    GGML_ASSERT(!claim || !lending_claim);
+    lending_claim = std::move(claim);
+}
+
+void llama_kv_cache::claim_rows(uint32_t n_kv) {
+    if (lending_claim) {
+        // padded attention reads and the indexer's sentinel cell stay within the next 256 rows
+        lending_claim(std::min(get_size(), n_kv + 256));
+    }
+}
+
 void llama_kv_cache::clear(bool data) {
+    if (data && lending_claim) {
+        lending_claim(get_size());
+    }
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -727,6 +772,14 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
+    if (host_mapped) {
+        // mapped storage executes on the device but takes host memory
+        std::map<ggml_backend_buffer_type_t, size_t> host;
+        for (const auto & [buft, size] : ret) {
+            host[ggml_backend_cpu_buffer_type()] += size;
+        }
+        ret = std::move(host);
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
@@ -849,6 +902,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 }
 
 bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info) {
+    if (lending_claim && (do_shift || !sc_info.empty())) {
+        lending_claim(get_size());
+    }
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -2465,6 +2521,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (lending_claim) {
+        lending_claim(get_size());
+    }
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -3197,6 +3256,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->claim_rows(n_kv);
 
     return true;
 }

@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -116,7 +117,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // K storage in mapped host memory, which device kernels read over the bus (a K-only cache, no V)
+                       bool   host_mapped = false);
 
     ~llama_kv_cache() = default;
 
@@ -274,6 +277,14 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    // storage lending (llama_moe_cache_exl3_attach_kv): the K and V tensors whose rows past the cells in use can be lent,
+    // or none when their layout does not allow it. The borrower's claim(n) is called before rows [0, n) are read or
+    // written, so it gives those rows back first; claim(get_size()) takes back all of them.
+    std::vector<ggml_tensor *> lending_storage() const;
+    void set_lending_claim(std::function<void(uint32_t)> claim);
+    // the graph of the ubatch just applied reads and writes rows below n_kv, padded attention reads go a little further
+    void claim_rows(uint32_t n_kv);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -304,7 +315,10 @@ private:
     // SWA
     const uint32_t n_swa = 0;
 
+    std::function<void(uint32_t)> lending_claim; // see set_lending_claim
+
     const bool is_indexer = false;
+    const bool host_mapped = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

@@ -1,5 +1,6 @@
 #include "llama-graph.h"
 
+#include "llama-exl3-runtime.h"
 #include "llama-model.h"
 
 #include "ggml-exl3.h"
@@ -19,7 +20,7 @@ ggml_tensor * llm_graph_context::build_exl3_mm(
 
     // the GDN projections of an EXL3 checkpoint keep the source's interleaved value heads; the graph uses them tiled
     const int64_t nk = hparams.ssm_n_group, nv = hparams.ssm_dt_rank, hd = hparams.ssm_d_state;
-    const bool reorder_heads = b.gdn && nk != nv;
+    const bool reorder_heads = b.gdn && !b.tiled && nk != nv;
     auto reorder = [&](ggml_tensor * t, bool to_tiled) {
         t = ggml_reshape_4d(ctx0, t, hd, to_tiled ? nv/nk : nk, to_tiled ? nk : nv/nk, rows);
         t = ggml_cont(ctx0, ggml_permute(ctx0, t, 0, 2, 1, 3));
@@ -53,7 +54,15 @@ ggml_tensor * llm_graph_context::build_exl3_mm(
 ggml_tensor * llm_graph_context::build_exl3_mm_id(
           ggml_tensor * w,
           ggml_tensor * cur,
-          ggml_tensor * ids) const {
+          ggml_tensor * ids,
+          ggml_tensor * slots) const {
+    // EXL3 weights carry their scales in the trellis
+    GGML_ASSERT(get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr);
+    if (slots != nullptr) {
+        GGML_ASSERT(exl3 != nullptr);
+        return exl3->build_mm_id(*this, w, cur, slots);
+    }
+
     const auto & b = model.exl3.at(w);
 
     ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);

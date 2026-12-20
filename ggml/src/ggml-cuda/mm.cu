@@ -9,6 +9,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mul-mat-wmma.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -463,6 +464,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // Q8_0 hyper-connection projections (LLAMA_HC_Q8) run as their F16 weights would on the weights scaled in half
+    // precision: the HC mat-vec kernels read the blocks, wider batches take the F16 path on a dequantized copy
+    if (ggml_cuda_is_hc_q8_0_weight(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !fusion.x_scale) {
+        if (ne11 <= 5 && ggml_cuda_mul_mat_vec_hc_q8_0(ctx, src0, src1, dst)) {
+            return false;
+        }
+        ggml_cuda_pool_alloc<half> w16(ctx.pool(), ggml_nelements(src0));
+        ggml_get_to_fp16_cuda(GGML_TYPE_Q8_0)(src0->data, w16.get(), ggml_nelements(src0), ctx.stream());
+        const ggml_tensor w = ggml_cuda_hc_q8_0_as_f16(src0, w16.get());
+        return ggml_cuda_mul_mat(ctx, &w, src1, dst);
+    }
+
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
@@ -484,6 +497,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         dst_vec.nb[2] = dst_vec.nb[1];
         dst_vec.nb[3] = dst_vec.nb[1];
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
+        return false;
+    }
+    if (dst->type == GGML_TYPE_F32 && ggml_cuda_should_use_mul_mat_wmma(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_wmma(ctx, src0, src1, dst);
         return false;
     }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {

@@ -24,6 +24,7 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_exl3_runtime;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -935,6 +936,8 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    const llama_exl3_runtime * exl3; // host EXL3 experts (llama-exl3-runtime.h); no default, so that every initializer sets it
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1200,6 +1203,8 @@ struct llm_graph_context {
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
 
+    const llama_exl3_runtime * exl3;
+
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
 
@@ -1252,10 +1257,12 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // with slots, the experts the EXL3 runtime's lookup gave slots
     ggml_tensor * build_exl3_mm_id(
               ggml_tensor * w,
               ggml_tensor * cur,
-              ggml_tensor * ids) const;
+              ggml_tensor * ids,
+              ggml_tensor * slots) const;
 
     // set the precisions of a MUL_MAT_ID with the experts w
     void set_prec_mm_id(ggml_tensor * res, const ggml_tensor * w) const;

@@ -8,8 +8,21 @@
 
 bool ggml_cuda_supports_exl3(const ggml_tensor * op, int cc);
 void ggml_cuda_op_mul_mat_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// two dense 1-5 row projections of the same input in one grouped launch sequence; false (nothing done) if they do not
+// qualify
+bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
+// an EXL3 projection above 8 rows whose input is the SwiGLU glu (split, or the two halves of one tensor), computed in
+// its input transform; false (nothing done) if they do not qualify
+bool ggml_cuda_op_mul_mat_exl3_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * glu);
+bool ggml_cuda_exl3_swiglu_enabled(); // GGML_CUDA_EXL3_SWIGLU, default on
+// a dense EXL3 projection above 8 rows whose input is mul = x * sigmoid(unary->src[0]), computed in its input transform
+bool ggml_cuda_op_mul_mat_exl3_sigmoid_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * unary,
+                                            const ggml_tensor * mul);
 
 #ifdef GGML_USE_HIP
+void ggml_cuda_exl3_stream_copy(ggml_backend_cuda_context & ctx, const ggml_tensor * table,
+        const ggml_exl3_stream_group & group, int blocks);
+
 // GGML_EXL3_F32_ROWS decodes a dense bank once for all rows; routed banks use GGML_EXL3_F32_FRAGMENT.
 enum ggml_cuda_exl3_mode { GGML_EXL3_F32, GGML_EXL3_F16_DOT, GGML_EXL3_F32_FRAGMENT, GGML_EXL3_F32_ROWS };
 enum ggml_cuda_exl3_stage { GGML_EXL3_INPUT, GGML_EXL3_MATRIX, GGML_EXL3_OUTPUT, GGML_EXL3_ALL };
@@ -30,6 +43,8 @@ struct ggml_cuda_exl3_args {
     int slot_stride = 0;
     const int64_t * fills = nullptr;
     int fill_stride = 0;
+    // SwiGLU input transforms only: the elements between the rows of x and of the up input (0: k)
+    int64_t x_stride = 0;
 };
 
 // Internal launch interface shared with the projection benchmark. Scratch is supplied by the caller.
@@ -96,8 +111,8 @@ static __device__ __forceinline__ void ggml_cuda_exl3_fragment2(const uint32_t *
                 w[group * 2 + j / 2] = ggml_cuda_exl3_mul1x2(uint16_t(window >> d0), uint16_t(window >> d1));
             }
         }
-    } else if constexpr ((bits_x2 == 10 || bits_x2 == 12 || bits_x2 == 14) && pair) {
-        // Two adjacent K5/K6/K7 windows span 21/22/23 bits, so one word pair supplies both states.
+    } else if constexpr ((bits_x2 == 10 || bits_x2 == 12 || bits_x2 == 14 || bits_x2 == 16) && pair) {
+        // Two adjacent K5/K6/K7/K8 windows span 21/22/23/24 bits, so one word pair supplies both states.
 #pragma unroll
         for (int j = 0; j < 8; j += 2) {
             constexpr int words = 4*bits_x2, step = bits_x2/2;
@@ -130,7 +145,17 @@ static __device__ __forceinline__ void ggml_cuda_exl3_fragment(const uint32_t * 
 
 template<int bits_x2>
 static __device__ __forceinline__ void ggml_cuda_exl3_fragment_fill(const uint32_t * tile, int lane, half w[8], uint32_t * dst) {
-    static_assert(bits_x2 == 7 || bits_x2 == 8, "read-through supports K3.5/K4");
+    static_assert(bits_x2 == 7 || bits_x2 == 8 || bits_x2 == 10 || bits_x2 == 12 || bits_x2 == 14 || bits_x2 == 16,
+                  "read-through supports K3.5/K4/K5/K6/K7/K8");
+    if constexpr (bits_x2 > 8) {
+        // a K5..K8 tile is more words than a wave has lanes: each lane copies every 32nd word, and the weights are
+        // decoded from the source tile with the paired decoder
+        if (dst) {
+            for (int i = lane; i < 4*bits_x2; i += 32) { dst[i] = tile[i]; }
+        }
+        ggml_cuda_exl3_fragment<bits_x2, true>(tile, lane, w);
+        return;
+    }
     constexpr int words = 4*bits_x2, span = bits_x2 == 7 ? 27 : 28;
     const uint32_t word = lane < words ? tile[lane] : 0;
     if (dst && lane < words) { dst[lane] = word; }

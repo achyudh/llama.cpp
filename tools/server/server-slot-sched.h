@@ -67,12 +67,15 @@ struct server_prompt {
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
 
+struct common_speculative;
+
 struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
+    std::vector<uint8_t> spec; // the speculative state (e.g. the MTP draft's carried rows)
 
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + spec.size();
     }
 };
 
@@ -189,7 +192,7 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, std::vector<uint8_t> state_spec = {});
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -201,7 +204,7 @@ struct server_prompt_cache {
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, common_speculative * spec = nullptr);
 
     void update();
 

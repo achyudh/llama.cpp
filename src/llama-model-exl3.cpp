@@ -7,8 +7,10 @@
 #include "ggml-exl3.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <stdexcept>
+#include <thread>
 
 // the first device buffer type in list whose device runs an EXL3 projection of this shape, or null
 static ggml_backend_buffer_type_t exl3_device_buft(const buft_list_t * list, int64_t k, int64_t n, int bits_x2, int64_t experts) {
@@ -174,7 +176,143 @@ int64_t llama_model_base::create_ngram_bias_exl3(llama_model_loader & ml) {
     return ggml_exl3_ngram_row_size(bits, hparams.ple_head_dim)/2;
 }
 
-size_t llama_model::get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp16_t * out, size_t out_elements) const {
+int64_t llama_model_base::create_embd_signs_exl3(llama_model_loader & ml) {
+    const int64_t bits_id = gguf_find_key(ml.metadata, "exl3.embd.bits");
+    if (bits_id < 0) {
+        return 0;
+    }
+    auto require = [&](const char * key, gguf_type type) {
+        const int64_t id = gguf_find_key(ml.metadata, key);
+        if (id < 0 || gguf_get_kv_type(ml.metadata, id) != type) {
+            throw std::runtime_error(format("invalid EXL3 token embedding metadata: %s", key));
+        }
+        return id;
+    };
+    const uint32_t bits = gguf_get_val_u32(ml.metadata, require("exl3.embd.bits", GGUF_TYPE_UINT32));
+    if (gguf_get_val_u32(ml.metadata, require("exl3.embd.version", GGUF_TYPE_UINT32)) != 1 ||
+        strcmp(gguf_get_val_str(ml.metadata, require("exl3.embd.codebook", GGUF_TYPE_STRING)), "mul1") ||
+        !ggml_exl3_ngram_row_size(bits, 256)) {
+        throw std::runtime_error("unsupported EXL3 token embedding codec");
+    }
+    const int64_t groups = (hparams.n_embd + 255) / 256;
+    exl3_embd_bits = bits;
+    tok_embd_signs = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "signs"), {256, groups}, llama_model_loader::TENSOR_EXL3);
+    if (tok_embd_signs->type != GGML_TYPE_F16) {
+        throw std::runtime_error("EXL3 token embedding signs must be F16");
+    }
+    return groups * int64_t(ggml_exl3_ngram_row_size(bits, 256) / 2);
+}
+
+// The EXL3 GDN projections of a checkpoint have their value heads in grouped order (the heads of one key head next to
+// each other), while the GDN ops take them tiled (value head j uses key head j % n_k), so build_exl3_mm reorders the
+// activations around them: the value part of the QKV outputs, the z outputs and the output projection's inputs. A
+// head is 128 columns, a whole Hadamard group of a bank, so moving whole heads (their 16 x 16 tiles and scales) is
+// exact: the device banks get their heads in tiled order once here, and the graph leaves their activations as they
+// are. Host-backed banks (their data can be a read-only mapping) keep the reorder.
+void llama_model_base::load_tensors_exl3_gdn() {
+    const int64_t nk = hparams.ssm_n_group, nv = hparams.ssm_dt_rank, hd = hparams.ssm_d_state;
+    if (exl3.empty() || nk <= 0 || nv <= nk || nv % nk || hd % 128) {
+        return;
+    }
+    // the grouped head of tiled head j
+    auto grouped = [&](int64_t j) { return j / nk + (j % nk) * (nv / nk); };
+    const int64_t t_start = ggml_time_us();
+    size_t n_banks = 0, bytes = 0;
+    for (auto & [packed, b] : exl3) {
+        if (!b.gdn || (b.tensor != LLM_TENSOR_ATTN_QKV && b.tensor != LLM_TENSOR_ATTN_GATE && b.tensor != LLM_TENSOR_SSM_OUT)) {
+            continue;
+        }
+        bool device = true;
+        for (const ggml_tensor * t : {packed, (const ggml_tensor *) b.suh, (const ggml_tensor *) b.svh}) {
+            device = device && t->buffer && !ggml_backend_buffer_is_host(t->buffer);
+        }
+        if (!device) {
+            continue;
+        }
+        const bool outputs = b.tensor != LLM_TENSOR_SSM_OUT; // permute output columns, else input rows
+        const int64_t k = b.suh->ne[0], n = b.svh->ne[0];
+        // the first permuted column of the outputs: the QKV projection's values follow its queries and keys
+        const int64_t first = b.tensor == LLM_TENSOR_ATTN_QKV ? 2*nk*hd : 0;
+        if (packed->ne[2] != 1 || (outputs ? n != first + nv*hd : k != nv*hd)) {
+            throw std::runtime_error(format("unexpected EXL3 GDN bank shape: %s", packed->name));
+        }
+        const size_t tile = ggml_exl3_tile_size(b.bits_x2), row = size_t(n/16) * tile, head_tiles = hd/16;
+        std::vector<uint8_t> src(ggml_nbytes(packed)), dst;
+        ggml_tensor * scale = outputs ? b.svh : b.suh;
+        std::vector<ggml_fp16_t> s_src(ggml_nelements(scale)), s_dst;
+        ggml_backend_tensor_get(packed, src.data(), 0, src.size());
+        ggml_backend_tensor_get(scale, s_src.data(), 0, ggml_nbytes(scale));
+        dst = src;
+        s_dst = s_src;
+        const int64_t s0 = outputs ? first : 0;
+        for (int64_t j = 0; j < nv; ++j) {
+            const int64_t g = grouped(j);
+            if (outputs) {
+                // in each K tile row, the head's N tiles are contiguous
+                for (int64_t kt = 0; kt < k/16; ++kt) {
+                    memcpy(dst.data() + kt*row + (first/16 + j*head_tiles)*tile, src.data() + kt*row + (first/16 + g*head_tiles)*tile,
+                           head_tiles*tile);
+                }
+            } else {
+                // the head's K tile rows are contiguous
+                memcpy(dst.data() + j*head_tiles*row, src.data() + g*head_tiles*row, head_tiles*row);
+            }
+            memcpy(s_dst.data() + s0 + j*hd, s_src.data() + s0 + g*hd, hd*sizeof(ggml_fp16_t));
+        }
+        ggml_backend_tensor_set(const_cast<ggml_tensor *>(packed), dst.data(), 0, dst.size());
+        ggml_backend_tensor_set(scale, s_dst.data(), 0, ggml_nbytes(scale));
+        b.tiled = true;
+        n_banks++;
+        bytes += src.size();
+    }
+    if (n_banks > 0) {
+        LLAMA_LOG_INFO("%s: value heads of %zu EXL3 GDN banks (%.2f MiB) put in tiled order in %.1f ms\n", __func__, n_banks,
+            bytes / 1024.0 / 1024.0, (ggml_time_us() - t_start) / 1000.0);
+    }
+}
+
+void llama_model::get_embd_rows(const llama_token * tokens, size_t n_tokens, float * out, size_t out_elements) const {
+    const auto * table = tok_embd;
+    const auto * signs = tok_embd_signs;
+    const size_t n_embd = hparams.n_embd;
+    const int groups = signs ? int(signs->ne[1]) : 0;
+    const size_t row_bytes = groups * ggml_exl3_ngram_row_size(exl3_embd_bits, 256);
+    if (!row_bytes || !table || table->type != GGML_TYPE_I16 || signs->type != GGML_TYPE_F16 || signs->ne[0] != 256 ||
+        !ggml_is_matrix(table) || !ggml_is_contiguous(table) || !ggml_is_contiguous(signs) ||
+        size_t(table->ne[0])*2 != row_bytes || !table->data || !signs->data || !table->buffer || !signs->buffer ||
+        !ggml_backend_buffer_is_host(table->buffer) || !ggml_backend_buffer_is_host(signs->buffer) ||
+        out_elements != n_tokens*n_embd || (n_tokens && (!tokens || !out))) {
+        throw std::runtime_error("invalid EXL3 token embedding gather descriptor");
+    }
+    std::vector<size_t> order(n_tokens);
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= table->ne[1]) {
+            throw std::runtime_error("EXL3 token embedding row is out of range");
+        }
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return tokens[a] < tokens[b]; });
+    std::vector<int32_t> unique;
+    unique.reserve(n_tokens);
+    for (size_t i : order) {
+        if (unique.empty() || unique.back() != tokens[i]) { unique.push_back(tokens[i]); }
+    }
+    if (can_prefetch.count(table)) { llama_prefetch_rows(table, unique.data(), unique.size()); }
+    for (size_t i = 0; i < order.size();) {
+        const int32_t row = tokens[order[i]];
+        float * first = out + order[i]*n_embd;
+        if (!ggml_exl3_decode_embd_row((const uint8_t *) table->data + size_t(row)*table->nb[1], row_bytes, exl3_embd_bits,
+                groups, (const ggml_fp16_t *) signs->data, first, n_embd)) {
+            throw std::runtime_error("EXL3 token embedding row decode failed");
+        }
+        for (++i; i < order.size() && tokens[order[i]] == row; ++i) {
+            std::memcpy(out + order[i]*n_embd, first, n_embd*sizeof(float));
+        }
+    }
+}
+
+size_t llama_model::get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp16_t * out, size_t out_elements,
+                                   size_t max_threads) const {
     const auto * table = per_layer_tok_embd;
     const auto * bias = per_layer_tok_embd_bias;
     const int dim = hparams.ple_head_dim;
@@ -221,18 +359,55 @@ size_t llama_model::get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp1
         if (unique.empty() || unique.back() != rows[i]) { head_of(rows[i]); unique.push_back(rows[i]); }
     }
     if (can_prefetch.count(table)) { llama_prefetch_rows(table, unique.data(), unique.size()); }
-    ggml_fp16_t decoded[256];
-    for (size_t i = 0; i < order.size();) {
-        const int32_t row = rows[order[i]];
-        const size_t head = head_of(row);
-        if (!ggml_exl3_decode_ngram_row((const uint8_t *) table->data + size_t(row)*table->nb[1], row_bytes,
-                exl3_ngram_bits, dim, (const ggml_fp16_t *) bias->data + head*dim, dim, decoded, dim)) {
-            throw std::runtime_error("EXL3 n-gram row decode failed");
+    // decodes the sorted entries [i0, i1), which start and end at row boundaries (head_of() has checked every row)
+    std::atomic<bool> failed = false;
+    auto decode = [&](size_t i0, size_t i1) {
+        ggml_fp16_t decoded[256];
+        for (size_t i = i0; i < i1;) {
+            const int32_t row = rows[order[i]];
+            const size_t head = head_of(row);
+            if (!ggml_exl3_decode_ngram_row((const uint8_t *) table->data + size_t(row)*table->nb[1], row_bytes,
+                    exl3_ngram_bits, dim, (const ggml_fp16_t *) bias->data + head*dim, dim, decoded, dim)) {
+                failed = true;
+                return;
+            }
+            do {
+                std::memcpy(out + order[i]*dim, decoded, dim*sizeof(ggml_fp16_t));
+                ++i;
+            } while (i < i1 && rows[order[i]] == row);
         }
-        do {
-            std::memcpy(out + order[i]*dim, decoded, dim*sizeof(ggml_fp16_t));
-            ++i;
-        } while (i < order.size() && rows[order[i]] == row);
+    };
+    // a prefill ubatch gathers rows for thousands of tokens, mostly from pages of the table that are not resident: decode
+    // them and take their page faults on several threads
+    size_t n_threads = std::min<size_t>(unique.size()/2048 + 1, std::max(1u, std::thread::hardware_concurrency()/2));
+    if (max_threads) {
+        n_threads = std::min(n_threads, max_threads);
+    }
+    if (n_threads <= 1) {
+        decode(0, order.size());
+    } else {
+        // split at row boundaries into about equal parts
+        std::vector<size_t> bounds = { 0 };
+        for (size_t t = 1; t < n_threads; ++t) {
+            size_t b = std::max(bounds.back(), order.size()*t/n_threads);
+            while (b > 0 && b < order.size() && rows[order[b]] == rows[order[b - 1]]) {
+                ++b;
+            }
+            bounds.push_back(b);
+        }
+        bounds.push_back(order.size());
+        std::vector<std::thread> workers;
+        for (size_t t = 0; t + 1 < bounds.size(); ++t) {
+            if (bounds[t] < bounds[t + 1]) {
+                workers.emplace_back(decode, bounds[t], bounds[t + 1]);
+            }
+        }
+        for (auto & w : workers) {
+            w.join();
+        }
+    }
+    if (failed) {
+        throw std::runtime_error("EXL3 n-gram row decode failed");
     }
     return unique.size();
 }

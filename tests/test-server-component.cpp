@@ -8,6 +8,8 @@
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 #include "../tools/server/server-task.h"
+#include "../common/speculative-mtp-state.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1879,6 +1881,80 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_mtp_state(testing & t) {
+    common_mtp_state state;
+    state.pending.resize(3);
+    const uint32_t bits[] = {0, 0x80000000, 0x7fc01234};
+    std::memcpy(state.pending.data(), bits, sizeof(bits));
+    for (size_t n : {size_t(0), size_t(1), size_t(64)}) {
+        state.rows.resize(n);
+        state.hidden.resize(n*state.pending.size());
+        for (size_t i = 0; i < n; ++i) {
+            state.rows[i] = {llama_token(i%16), llama_pos(i + 100)};
+        }
+        for (size_t i = 0; i < state.hidden.size(); ++i) {
+            state.hidden[i] = float(i) - 17.0f;
+        }
+        for (int32_t keep : {-1, 0, int32_t(n)}) {
+            for (uint32_t flags = 0; flags < 4; ++flags) {
+                state.keep = keep;
+                state.next = flags & 1;
+                state.current = flags & 2;
+                const auto data = common_mtp_state_save(state);
+                const auto restored = common_mtp_state_load(data, 3, 16);
+                t.assert_true("exact MTP state roundtrip", common_mtp_state_save(restored) == data);
+            }
+        }
+    }
+    const auto data = common_mtp_state_save(state);
+    auto rejected = [&](const std::vector<uint8_t> & bad, uint32_t width = 3) {
+        try {
+            (void) common_mtp_state_load(bad, width, 16);
+            return false;
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+    };
+    for (size_t n = 0; n < data.size(); ++n) {
+        t.assert_true("truncated MTP state rejected", rejected({data.begin(), data.begin() + n}));
+    }
+    auto bad = data;
+    bad.push_back(0);
+    t.assert_true("trailing MTP bytes rejected", rejected(bad));
+    t.assert_true("different hidden width rejected", rejected(data, 4));
+    for (const auto & field : std::vector<std::pair<size_t, uint32_t>>{{0, 0}, {1, 2}, {2, UINT32_MAX}, {3, 65}, {4, 65}, {5, 4}}) {
+        bad = data;
+        std::memcpy(bad.data() + field.first*sizeof(uint32_t), &field.second, sizeof(field.second));
+        t.assert_true("invalid MTP header rejected", rejected(bad));
+    }
+    for (const auto & field : std::vector<std::pair<size_t, int32_t>>{{0, -1}, {0, 16}, {1, -1}}) {
+        bad = data;
+        std::memcpy(bad.data() + 24 + 3*sizeof(float) + field.first*sizeof(int32_t), &field.second, sizeof(field.second));
+        t.assert_true("invalid deferred token or position rejected", rejected(bad));
+    }
+    state.hidden.pop_back();
+    bool invalid = false;
+    try {
+        (void) common_mtp_state_save(state);
+    } catch (const std::invalid_argument &) {
+        invalid = true;
+    }
+    t.assert_true("unpaired MTP hidden rows rejected", invalid);
+}
+
+static void test_prompt_cache_spec_state(testing & t) {
+    server_prompt prompt {server_tokens(llama_tokens{1, 2, 3}, false), {}, {}};
+    server_prompt_cache cache(1, 0);
+    const std::vector<uint8_t> state(128, 0x5a);
+    auto * entry = cache.alloc(prompt, 64, 32, state);
+    t.assert_true("prompt state allocated", entry != nullptr);
+    t.assert_true("speculative state retained", entry->data.spec == state);
+    t.assert_equal("speculative bytes counted", size_t(64 + 32 + 128), cache.size());
+    server_prompt other {server_tokens(llama_tokens{4, 5, 6}, false), {}, {}};
+    t.assert_true("oversize speculative state rejected", cache.alloc(other, 64, 32, std::vector<uint8_t>(1024*1024)) == nullptr);
+    t.assert_equal("oversize does not evict existing state", size_t(1), cache.states.size());
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1891,6 +1967,8 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("mtp_state",     test_mtp_state);
+    t.test("prompt_cache_spec_state", test_prompt_cache_spec_state);
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);

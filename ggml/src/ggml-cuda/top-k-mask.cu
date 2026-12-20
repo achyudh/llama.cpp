@@ -4,6 +4,9 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
 // one block per row: fill the row with -inf, then copy the mask cells of the live picks and the extra cells
@@ -292,6 +295,29 @@ static void top_k_cells_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->type == GGML_TYPE_I32) {
+#ifdef GGML_USE_HIP
+        // a few rows (decode and verify) take bitmaps of the context length instead of the 256k-cell chunks, which fill
+        // fewer words of LDS and leave room for more blocks; GGML_CUDA_TOP_K_CELLS_COMPACT=0 turns it off
+        static const bool compact = [] {
+            const char * value = getenv("GGML_CUDA_TOP_K_CELLS_COMPACT");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        const int64_t n_kv = ggml_get_op_params_i32(dst, 0);
+        if (compact && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ctx.device].cc) &&
+                ggml_nrows(dst) <= 8 && n_kv <= 131072) {
+#define CELLS_COMPACT_CASE(size) \
+            if (n_kv <= size) { \
+                if (dst->src[0]->type == GGML_TYPE_F16) { top_k_cells_cuda<half, size>(ctx, dst); } \
+                else { top_k_cells_cuda<float, size>(ctx, dst); } \
+                return; \
+            }
+            CELLS_COMPACT_CASE(16384)
+            CELLS_COMPACT_CASE(32768)
+            CELLS_COMPACT_CASE(131072)
+#undef CELLS_COMPACT_CASE
+        }
+#endif
+
         if (dst->src[0]->type == GGML_TYPE_F16) {
             top_k_cells_cuda<half>(ctx, dst);
         } else {

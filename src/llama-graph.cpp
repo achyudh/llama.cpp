@@ -1,5 +1,8 @@
 #include "llama-graph.h"
 
+#include "ggml-exl3.h"
+
+#include "llama-exl3-runtime.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1813,7 +1816,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
-    gf               (res->get_gf()) {
+    gf               (res->get_gf()),
+    exl3             (params.exl3) {
         res->set_params(params);
 
         // the MoE cache banks in the compute buffer must be the first tensors of the graph
@@ -2008,11 +2012,15 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // EXL3 experts, from the EXL3 runtime's cache if they have slots (llama-graph-exl3.cpp); no LoRA
+    if (model.exl3.count(w)) {
+        GGML_ASSERT(slots == nullptr || cached);
+        ggml_tensor * res = build_exl3_mm_id(w, cur_mm, ids, slots);
+        set_prec_mm_id(res, w);
+        return res;
+    }
     // the experts in the MoE cache are selected by their slots
-    // EXL3 experts are not in the MoE cache (llama_context disables it for them)
-    GGML_ASSERT(slots == nullptr || !model.exl3.count(w));
-    ggml_tensor * res = model.exl3.count(w) ? build_exl3_mm_id(w, cur_mm, ids) :
-        slots == nullptr ?
+    ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
             w_s ? (cached ? moe_cache->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT, il) : w_s) : nullptr,
@@ -2632,7 +2640,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = exl3 ? exl3->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts) :
+        moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2786,6 +2795,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
+        // an EXL3 down projection above 8 rows computes the split SwiGLU in its input transform (the graph split at the
+        // expert copies would keep a backend fusion apart); LLAMA_EXL3_SWIGLU_FUSE=0 keeps the separate SwiGLU
+        static const bool exl3_swiglu_fuse = [] {
+            const char * value = getenv("LLAMA_EXL3_SWIGLU_FUSE");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        if (exl3_swiglu_fuse && experts->op == GGML_OP_MUL_MAT_EXL3 && experts->src[1] == cur && cur->op == GGML_OP_GLU &&
+                ggml_get_glu_op(cur) == GGML_GLU_OP_SWIGLU && cur->src[1] && ((const int32_t *) cur->op_params)[1] == 0 &&
+                !(cur->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ggml_exl3_set_swiglu(experts, cur->src[0], cur->src[1]);
+        }
         cb(experts, "ffn_moe_down", il);
 
         if (amax_src1.scale_s) {
@@ -2797,6 +2817,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_tensor * experts = cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
+        exl3 ? build_experts(cur, selected_experts, cache.slots, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);

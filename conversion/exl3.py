@@ -59,6 +59,9 @@ class Exl3Converter:
         self.ordinary: dict[str, Source] = {}
         self.ordinary_hashes: dict[str, dict[str, Any]] = {}
         self.table: Payload | None = None
+        self.embd: Payload | None = None
+        self.embd_signs: Payload | None = None
+        self.embd_bits = 0
         self.head_dim = 0
 
         if model.is_big_endian or not model.lazy or model.use_temp_file or model.remote_hf_model_id:
@@ -168,11 +171,38 @@ class Exl3Converter:
             raise ValueError(f'Invalid EXL3 auxiliary shape/type: {prefix}')
         return packed, su, sv, rate
 
+    def plan_embd(self) -> None:
+        # ExLlamaV3 1.7 token embedding tables: rows of 256-wide rings (the n-gram codec, K bits a position, an F16 scale
+        # word each), with a Hadamard rotation and a sign vector per group:
+        # group g of a row = signs[g] * hadamard(decode_mul1(states) * scale)
+        packed = self.aliases.get('model.embed_tokens.trellis')
+        if packed is None:
+            return
+        signs = self.aliases.get('model.embed_tokens.signs')
+        if signs is None or 'model.embed_tokens.suh' in self.aliases or packed.dtype != 'I16' or len(packed.shape) != 2 or \
+                signs.dtype != 'F16' or len(signs.shape) != 2 or signs.shape[1] != 256:
+            raise ValueError('Invalid EXL3 token embedding table')
+        rows, width = packed.shape
+        groups = signs.shape[0]
+        n_embd = self.model.hparams['hidden_size']
+        if width % groups or (width // groups - 1) % 16 or groups * 256 < n_embd or (groups - 1) * 256 >= n_embd:
+            raise ValueError('EXL3 token embedding geometry does not match the model width')
+        bits = (width // groups - 1) // 16
+        if not 1 <= bits <= 8 or rows != self.model.hparams['vocab_size']:
+            raise ValueError('Unsupported EXL3 token embedding rate or vocabulary')
+        name = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.TOKEN_EMBD]
+        self.embd = Payload(name + '.weight', (rows, width), 'I16', [(packed, 0, packed.nbytes)])
+        self.embd_signs = Payload(name + '.signs', (groups, 256), 'F16', [(signs, 0, signs.nbytes)])
+        self.embd_bits = bits
+        self.use(packed, 'embedding', [self.embd.name])
+        self.use(signs, 'embedding', [self.embd_signs.name])
+
     def plan(self) -> None:
         model = self.model
         groups: dict[str, list[tuple[int, str]]] = {}
+        self.plan_embd()
         for alias in self.aliases:
-            if not alias.endswith('.trellis'):
+            if not alias.endswith('.trellis') or self.aliases[alias].name in self.account:
                 continue
             prefix = alias.removesuffix('.trellis')
             match = re.fullmatch(r'(model\.layers\.\d+\.mlp\.experts)\.(\d+)\.(down_proj|gate_proj|up_proj)', prefix)
@@ -297,6 +327,13 @@ class Exl3Converter:
             writer.add_uint32('exl3.' + name + '.bits_x2', rate)
         for payload in self.payloads:
             writer.add_tensor(payload.name, payload.array(self))
+        if self.embd:
+            writer.add_uint32('exl3.embd.version', 1)
+            writer.add_string('exl3.embd.codebook', 'mul1')
+            writer.add_uint32('exl3.embd.bits', self.embd_bits)
+            for payload in (self.embd, self.embd_signs):
+                writer.add_tensor(payload.name, payload.array(self))
+                self.payloads.append(payload)
         if self.table:
             writer.add_uint32('exl3.ngram.version', 1)
             writer.add_string('exl3.ngram.codebook', 'mul1')

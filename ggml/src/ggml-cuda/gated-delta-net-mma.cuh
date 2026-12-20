@@ -38,5 +38,11 @@ struct ggml_cuda_gdn_mma_args {
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args
 template <typename T>
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args<T> & args);
+
+// device scratch the chunked kernel needs for these args (0 when it needs none); the op reserves it after dst
 template <typename T>
-bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & args, cudaStream_t stream);
+size_t ggml_cuda_gdn_mma_scratch_size(int device, const ggml_cuda_gdn_mma_args<T> & args);
+
+// scratch: ggml_cuda_gdn_mma_scratch_size(device, args) bytes
+template <typename T>
+bool ggml_cuda_gdn_mma_launch(void * scratch, int device, const ggml_cuda_gdn_mma_args<T> & args, cudaStream_t stream);

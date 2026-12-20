@@ -844,6 +844,7 @@ struct llama_model {
         int bits_x2;
         llm_tensor tensor;
         bool gdn;
+        bool tiled = false; // GDN value heads already in tiled order (load_tensors_exl3_gdn)
     };
     std::unordered_map<const ggml_tensor *, exl3_weight> exl3;
 
@@ -851,8 +852,23 @@ struct llama_model {
     // per-head F16 bias; exl3_ngram_bits is 0 for a plain table
     int exl3_ngram_bits = 0;
 
-    // decodes each unique requested row once into out [ple_head_dim, n_rows]; returns the number of unique rows
-    size_t get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp16_t * out, size_t out_elements) const;
+    // decodes each unique requested row once into out [ple_head_dim, n_rows], on up to max_threads threads (0: as many
+    // as the row count warrants, up to half the hardware threads); returns the number of unique rows
+    size_t get_ngram_rows(const int32_t * rows, size_t n_rows, ggml_fp16_t * out, size_t out_elements,
+                          size_t max_threads = 0) const;
+
+    // the PLE n-gram table rows of n_tokens tokens (qwen4exp), [ple_n_heads] per token: tokens[i] is the token (the image
+    // token for an embedding row) and prev[i*(ple_ngram_size - 1)..] its predecessors, oldest first, LLAMA_TOKEN_NULL
+    // where there is none
+    void get_ngram_indices(const llama_token * tokens, const llama_token * prev, int64_t n_tokens, int32_t * idx) const;
+
+    // EXL3 token embedding (ExLlamaV3 1.7, llama-model-exl3.cpp): tok_embd holds packed rows of 256-wide rings, decoded on
+    // the host with the Hadamard rotation and tok_embd_signs; exl3_embd_bits is 0 for a plain table
+    int exl3_embd_bits = 0;
+    struct ggml_tensor * tok_embd_signs = nullptr;
+
+    // decodes each unique requested token's row once into out [n_embd, n_tokens]
+    void get_embd_rows(const llama_token * tokens, size_t n_tokens, float * out, size_t out_elements) const;
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -1194,6 +1210,10 @@ struct llama_model_base : public llama_model {
     // row in I16 words; otherwise returns ple_head_dim
     int64_t create_ngram_bias_exl3(llama_model_loader & ml);
 
+    // for a GGUF with an EXL3 token embedding table: checks its codec, creates the sign vectors and returns the width of a
+    // packed row in I16 words; otherwise returns 0
+    int64_t create_embd_signs_exl3(llama_model_loader & ml);
+
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
@@ -1218,6 +1238,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: put the value heads of the device EXL3 GDN banks in tiled order (llama-model-exl3.cpp)
+    void load_tensors_exl3_gdn();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

@@ -88,7 +88,8 @@ constexpr int gemm_wmma_smem() {
 // Stores the accumulators of a BM x 128 tile: rows row0.. (of m) of columns col0.. With rotate, applies the output
 // rotation and svh scale of the 128-column group and stores dst[row][n0 + col]; routed rows go to dst row perm[row].
 // With NT threads of 4 or 8 waves, a wave holds WM = BM / (NT / 32 / WAVES_N) rows.
-template<int BM, bool routed, bool rotate, int NT = gemm_wmma::THREADS>
+// With half_out (routed only) dst holds FP16 rows, clamped to the FP16 range.
+template<int BM, bool routed, bool rotate, int NT = gemm_wmma::THREADS, bool half_out = false>
 static __device__ __forceinline__ void gemm_wmma_epilogue(char * smem,
                                                           gemm_wmma_float8 (&acc)[BM / (NT / 32 / gemm_wmma::WAVES_N) / 16][gemm_wmma::WN / 16],
                                                           const half * __restrict__ svh, float * __restrict__ dst,
@@ -146,7 +147,12 @@ static __device__ __forceinline__ void gemm_wmma_epilogue(char * smem,
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int col = n0 + col0 + j * 32 + lane;
-                    dst[out * n + col] = v[j] * 0.08838834764831844f * __half2float(svh[col]);
+                    const float value = v[j] * 0.08838834764831844f * __half2float(svh[col]);
+                    if constexpr (half_out) {
+                        ((half *) dst)[out * n + col] = __float2half(fminf(fmaxf(value, -65504.0f), 65504.0f));
+                    } else {
+                        dst[out * n + col] = value;
+                    }
                 }
             }
         }
@@ -261,6 +267,120 @@ static __device__ __forceinline__ void gemm_f16_wmma_tile(char * smem, const TX 
     gemm_wmma_epilogue<BM, false, rotate>(smem, acc, svh, dst, nullptr, m, n, n0, row0, col0);
 }
 #endif // GGML_CUDA_GEMM_WMMA
+
+#ifdef GGML_CUDA_GEMM_WMMA
+// gemm_f16_wmma_tile with FP16 X loaded from global memory straight into registers in the matrix instructions' layout
+// (hipBLASLt's direct-to-VGPR operand); only W goes through LDS. A wave loads its own 64 rows, so the two waves of a row
+// block both read them (the second from the caches). X is loaded one step ahead into the other register set, W into
+// registers and then the other LDS stage, as in gemm_f16_wmma_tile.
+template<int BM>
+static __device__ __forceinline__ void gemm_f16_wmma_dtv_tile(char * smem, const half * __restrict__ x, const half * __restrict__ w,
+                                                              const half * __restrict__ svh, float * __restrict__ dst, int m,
+                                                              int n, int k, int n0, int row0, int col0, int n_cb, int vb) {
+    using namespace gemm_wmma;
+    constexpr int WM = BM / (THREADS / 32 / WAVES_N);
+    constexpr int STAGE = BN * LDK; // halves per LDS stage (W only)
+    _Float16 * stages = (_Float16 *) smem;
+
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const int wm = warp / WAVES_N, wn = warp % WAVES_N;
+
+    gemm_wmma_float8 acc[WM / 16][WN / 16];
+#pragma unroll
+    for (int i = 0; i < WM / 16; ++i) {
+#pragma unroll
+        for (int j = 0; j < WN / 16; ++j) { acc[i][j] = gemm_wmma_float8{0, 0, 0, 0, 0, 0, 0, 0}; }
+    }
+
+    const __amdgpu_buffer_rsrc_t xr = gemm_wmma_rsrc(x, uint32_t(m) * k * 2);
+    const __amdgpu_buffer_rsrc_t wr = gemm_wmma_rsrc(w, uint32_t(n_cb * BN) * k * 2);
+    // a lane holds row lane % 16 of each 16-row fragment, K 8 * (lane / 16).. of each 16-K half step; rows past m read
+    // row m - 1
+    uint32_t xo[WM / 16], wo[B_PIECES];
+#pragma unroll
+    for (int i = 0; i < WM / 16; ++i) {
+        xo[i] = (uint32_t(min(row0 + wm * WM + i * 16 + lane % 16, m - 1)) * k + 8 * (lane / 16)) * 2;
+    }
+#pragma unroll
+    for (int p = 0; p < B_PIECES; ++p) {
+        const int idx = tid + p * THREADS, r = idx / (BK / 8), c = (idx % (BK / 8)) * 8;
+        wo[p] = (uint32_t(col0 + r) * k + c) * 2;
+    }
+    gemm_wmma_half8 xa[2][WM / 16][BK / 16], rb[B_PIECES];
+    const int kstart = (vb % 32) * 128 % k;
+
+#define GD_KP(K0) ((K0) + kstart < k ? (K0) + kstart : (K0) + kstart - k)
+#define GD_LOAD_X(K0, BUF)                                                                                                  \
+    {                                                                                                                       \
+        const int kp = GD_KP(K0);                                                                                           \
+        _Pragma("unroll") for (int i = 0; i < WM / 16; ++i) {                                                               \
+            _Pragma("unroll") for (int kk = 0; kk < BK / 16; ++kk) { xa[BUF][i][kk] = gemm_wmma_load16(xr, xo[i], (kp + kk * 16) * 2); } \
+        }                                                                                                                   \
+    }
+#define GD_LOAD_W(K0)                                                                                                       \
+    {                                                                                                                       \
+        const int kp = GD_KP(K0);                                                                                           \
+        _Pragma("unroll") for (int p = 0; p < B_PIECES; ++p) { rb[p] = gemm_wmma_load16(wr, wo[p], kp * 2); }               \
+    }
+#define GD_STORE_W(STAGE_PTR)                                                                                               \
+    _Pragma("unroll") for (int p = 0; p < B_PIECES; ++p) {                                                                  \
+        const int idx = tid + p * THREADS, r = idx / (BK / 8), c = (idx % (BK / 8)) * 8;                                    \
+        *(gemm_wmma_half8 *) ((STAGE_PTR) + r * LDK + c) = rb[p];                                                           \
+    }
+#define GD_STEP(K0, CUR)                                                                                                    \
+    {                                                                                                                       \
+        GD_LOAD_X((K0) + BK, (CUR) ^ 1);                                                                                    \
+        GD_LOAD_W((K0) + BK);                                                                                               \
+        const _Float16 * bs = stages + (CUR) * STAGE + (wn * WN + lane % 16) * LDK + 8 * (lane / 16);                       \
+        _Pragma("unroll") for (int kk = 0; kk < BK / 16; ++kk) {                                                            \
+            gemm_wmma_half8 b[WN / 16];                                                                                     \
+            _Pragma("unroll") for (int j = 0; j < WN / 16; ++j) { b[j] = *(const gemm_wmma_half8 *) (bs + j * 16 * LDK + kk * 16); } \
+            _Pragma("unroll") for (int i = 0; i < WM / 16; ++i) {                                                           \
+                _Pragma("unroll") for (int j = 0; j < WN / 16; ++j) {                                                       \
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(xa[CUR][i][kk], b[j], acc[i][j]);          \
+                }                                                                                                           \
+            }                                                                                                               \
+        }                                                                                                                   \
+        __builtin_amdgcn_sched_barrier(0);                                                                                  \
+        GD_STORE_W(stages + ((CUR) ^ 1) * STAGE);                                                                           \
+        gemm_wmma_lds_barrier();                                                                                            \
+    }
+
+    GD_LOAD_X(0, 0);
+    GD_LOAD_W(0);
+    GD_STORE_W(stages);
+    gemm_wmma_lds_barrier();
+    for (int k0 = 0; k0 < k; k0 += 2 * BK) {
+        GD_STEP(k0, 0);
+        GD_STEP(k0 + BK, 1);
+    }
+#undef GD_STEP
+#undef GD_STORE_W
+#undef GD_LOAD_W
+#undef GD_LOAD_X
+#undef GD_KP
+
+    gemm_wmma_epilogue<BM, false, true>(smem, acc, svh, dst, nullptr, m, n, n0, row0, col0);
+}
+#endif // GGML_CUDA_GEMM_WMMA
+
+// gemm_f16_wmma (rotate, FP16 X) on gemm_f16_wmma_dtv_tile
+template<int BM>
+__launch_bounds__(gemm_wmma::THREADS)
+static __global__ void gemm_f16_wmma_dtv(const half * __restrict__ x, const half * __restrict__ w, const half * __restrict__ svh,
+                                         float * __restrict__ dst, int m, int n, int k, int n0) {
+#ifdef GGML_CUDA_GEMM_WMMA
+    using namespace gemm_wmma;
+    __shared__ __attribute__((aligned(16))) char smem[std::max(2 * BN * LDK * 2, YROWS * LDY * 4)];
+    const int n_rb = (m + BM - 1) / BM, n_cb = gridDim.x / n_rb;
+    const int group = blockIdx.x / (GROUP_M * n_cb), first = group * GROUP_M, size = min(n_rb - first, GROUP_M);
+    const int row_block = first + (blockIdx.x % (GROUP_M * n_cb)) % size, col_block = (blockIdx.x % (GROUP_M * n_cb)) / size;
+    gemm_f16_wmma_dtv_tile<BM>(smem, x, w, svh, dst, m, n, k, n0, row_block * BM, col_block * BN, n_cb, row_block);
+#else
+    GGML_UNUSED_VARS(x, w, svh, dst, m, n, k, n0);
+    NO_DEVICE_CODE;
+#endif
+}
 
 // X is FP16, or FP32 (TX = float) converted to FP16 on its way to LDS.
 template<int BM, bool rotate, typename TX = half>

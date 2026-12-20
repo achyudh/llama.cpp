@@ -1253,6 +1253,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    ggml_backend_sched_alias_callback callback_alias;
+    void * callback_alias_user_data;
+
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
@@ -1875,8 +1878,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // create a copy of the input in the split's backend
                     if (new_copy) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
+                        // a host weight read by the first node of the split may live in a tensor the user provides
+                        struct ggml_tensor * alias = NULL;
+                        if (sched->callback_alias != NULL && sched->n_copies == 1 && i == split->i_start &&
+                                ggml_backend_sched_is_host_weight(src)) {
+                            alias = sched->callback_alias(backend, src, node, sched->callback_alias_user_data);
+                            GGML_ASSERT(alias == NULL || (alias->data != NULL && ggml_are_same_layout(alias, src)));
+                        }
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            if (alias != NULL) {
+                                tensor_copy->view_src  = alias;
+                                tensor_copy->view_offs = 0;
+                                tensor_copy->data      = alias->data;
+                                tensor_copy->buffer    = alias->buffer;
+                            }
                             if (is_split_host_copy) {
                                 ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
                             } else {
@@ -2762,6 +2778,12 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     sched->callback_copy_user_data = user_data;
 }
 
+void ggml_backend_sched_set_alias_callback(ggml_backend_sched_t sched, ggml_backend_sched_alias_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_alias = callback;
+    sched->callback_alias_user_data = user_data;
+}
+
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
@@ -2810,6 +2832,22 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
 }
 
+size_t ggml_backend_sched_get_planned_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+
+    return ggml_gallocr_get_planned_size(sched->galloc, backend_index);
+}
+
+ggml_backend_buffer_t ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+
+    return ggml_gallocr_get_buffer(sched->galloc, backend_index);
+}
+
 void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
@@ -2833,6 +2871,7 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
 bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
     switch (op) {
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_GATED_DELTA_NET:
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
         case GGML_OP_CUMSUM:

@@ -2074,6 +2074,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ASSERT(ggml_exl3_compute_forward_part(tensor, params->ith, params->nth));
             } break;
+        case GGML_OP_MOE_RESOLVE:
+            {
+                if (params->ith == 0) { GGML_ASSERT(ggml_moe_resolve_compute(tensor)); }
+            } break;
         case GGML_OP_OUT_PROD:
             {
                 ggml_compute_forward_out_prod(params, tensor);
@@ -2700,6 +2704,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_NONE:
+        case GGML_OP_MOE_RESOLVE:
             {
                 n_tasks = 1;
             } break;
