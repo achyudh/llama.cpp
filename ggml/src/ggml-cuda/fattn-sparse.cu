@@ -850,6 +850,8 @@ static __global__ void fs_attend_heads(
 #define FS_TKEYS 16
 // cells per window of fs_union
 #define FS_UWIN  4096
+// loader threads of fs_attend_tiled: each stages 2 K units and 1 V pair of a step
+#define FS_TLOAD 128
 
 // The union of the cell lists of a tile of FS_TILE consecutive query rows of one sequence, ascending, and per entry a
 // byte whose bit t says that row t of the tile selects the cell. A wave per row walks its list in windows of FS_UWIN
@@ -966,14 +968,14 @@ static __global__ void fs_union(const int32_t * __restrict__ idx_ptr, const int3
 
 // The prefill form for tiles of FS_TILE rows (fs_union): a block per (tile, KV head) walks the union FS_TKEYS keys per
 // step. Its first FS_TILE*G/16 waves do the math, a wave per 16 of the query rows q = t*G + h (row t of the tile, head h
-// of the group), and as many loader waves stage the next step's keys meanwhile: K [key][dim] and V^T [dim][key]
+// of the group), and FS_TLOAD loader threads stage the next step's keys meanwhile: K [key][dim] and V^T [dim][key]
 // dequantized to FP16 in the other of two LDS stages, Q in FP16 beside them. A math wave computes S^T = K Q^T and
 // O^T += V^T P^T with WMMA. In S^T a lane holds 8 keys of one query row (the row of lane % 16), so the row's maximum
 // and sum need one exchange with lane ^ 16, its rescale is a per-lane factor, and its P^T fragment is the lane's own
 // eight values. A key that row t did not select scores -inf. Q, K, V and P are rounded to FP16; scores, maxima, sums
 // and O are FP32.
 template <int D, int G, ggml_type type_K, ggml_type type_V>
-__launch_bounds__(2*(FS_TILE*G/16)*WARP_SIZE, 1)
+__launch_bounds__((FS_TILE*G/16)*WARP_SIZE + FS_TLOAD, 1)
 static __global__ void fs_attend_tiled(
         const char * __restrict__ Q, const char * __restrict__ K, const char * __restrict__ V,
         const int32_t * __restrict__ ucells, const uint8_t * __restrict__ umask, const int32_t * __restrict__ ucount,
@@ -983,17 +985,20 @@ static __global__ void fs_attend_tiled(
         const int64_t nbv1, const int64_t nbv2, const int64_t nbv3) {
 #ifdef GGML_CUDA_GEMM_WMMA
     constexpr int QR  = FS_TILE*G;
-    constexpr int NM  = (QR/16)*WARP_SIZE; // math threads, then as many loader threads
-    constexpr int NT  = 2*NM;
+    constexpr int NM  = (QR/16)*WARP_SIZE; // math threads, then FS_TLOAD loader threads
+    constexpr int NT  = NM + FS_TLOAD;
     constexpr int KS  = D/16;              // 16-dim steps of S^T
     constexpr int LDK = D + 8;             // halves per row of Q and of staged K
     constexpr int LDV = FS_TKEYS;          // halves per staged V^T row
     constexpr int GR  = D/16;              // 16-element groups per row
+    // V^T row r is staged at row r + 2*(r/16): the 16-row groups of one store instruction (fs_attend_tiled's loader)
+    // start on different banks
+    constexpr int VR  = D + 2*(D/16);
     static_assert(QR % 16 == 0 && FS_TILE <= 8 && FS_TKEYS == 16, "whole waves, a mask byte, one key fragment");
 
     __shared__ __attribute__((aligned(16))) _Float16 sq[QR*LDK];
     __shared__ __attribute__((aligned(16))) _Float16 sk[2][FS_TKEYS*LDK];
-    __shared__ __attribute__((aligned(16))) _Float16 svt[2][D*LDV];
+    __shared__ __attribute__((aligned(16))) _Float16 svt[2][VR*LDV];
     __shared__ uint8_t sm[2][FS_TKEYS];
 
     const int tiles_per_seq = (n_q + FS_TILE - 1)/FS_TILE;
@@ -1048,7 +1053,7 @@ static __global__ void fs_attend_tiled(
                 f1.dequant(x1);
 #pragma unroll
                 for (int i = 0; i < 16; ++i) {
-                    *(half2 *) (svt[st] + (e0 + i)*LDV + 2*kp) = make_half2(x0[i], x1[i]);
+                    *(half2 *) (svt[st] + (e0 + i + 2*(e0/16))*LDV + 2*kp) = make_half2(x0[i], x1[i]);
                 }
             }
         }
@@ -1071,106 +1076,80 @@ static __global__ void fs_attend_tiled(
     }
     gemm_wmma_lds_barrier();
 
+    // steps in pairs: an odd count gets a last step of the union's last cell with an empty mask (it adds nothing)
+    const int n_s = (n_c + 1) & ~1;
+
     if (tid >= NM) {
         // loader, two steps deep: while the math waves take step c, it stores step c + 1 from rows (and mask bytes) it
         // loaded during step c - 1, and loads the rows of step c + 2, whose cells it read during step c - 1, so a row
-        // load has a whole step to arrive. A thread has UPT of stage()'s units per step, unrolled.
-        constexpr int NL  = NT - NM;
-        constexpr int NK  = FS_TKEYS*GR;      // K units
-        constexpr int NU  = NK + (FS_TKEYS/2)*GR;
-        constexpr int UPT = (NU + NL - 1)/NL;
+        // load has a whole step to arrive. A thread has stage()'s K units lt and lt + FS_TLOAD and V pair lt of each
+        // step, so the code has no branches on the unit kind (rows loaded under a branch were sunk to their use and
+        // waited for there); steps past the union repeat its last step.
         static_assert(type_K == type_V, "one fragment type for K and V");
-        const int lt = tid - NM;
-        int cell[UPT][2];
-        fs_frag<type_K, 16> fa[UPT][2], fb[UPT][2];
-        uint8_t ma = 0, mb = 0;
-#define FS_LD_CELLS(C)                                                                                                  \
-        {                                                                                                            \
-            const int c0_ = (C)*FS_TKEYS, nk_ = min(FS_TKEYS, n_u - c0_);                                            \
-            _Pragma("unroll") for (int j = 0; j < UPT; ++j) {                                                        \
-                const int it = lt + j*NL;                                                                            \
-                const int k0 = it < NK ? it / GR : 2*((it - NK) / GR);                                               \
-                const int k1 = it < NK ? k0 : k0 + 1;                                                                \
-                if (it < NU) {                                                                                       \
-                    cell[j][0] = uc[c0_ + min(k0, nk_ - 1)];                                                         \
-                    cell[j][1] = uc[c0_ + min(k1, nk_ - 1)];                                                         \
-                }                                                                                                    \
-            }                                                                                                        \
+        static_assert(FS_TKEYS*GR == 2*FS_TLOAD && (FS_TKEYS/2)*GR == FS_TLOAD, "2 K units and a V pair per thread");
+        if (n_c == 0) {
+            return;
         }
-#define FS_LD_ROWS(C, F, MK)                                                                                            \
+        const int lt  = tid - NM;
+        const int e0  = (lt % GR)*16;               // the dims of the K units
+        const int kk0 = lt / GR;                    // their keys: kk0 and kk0 + FS_TKEYS/2
+        const int ev0 = (lt / (FS_TKEYS/2))*16;     // the dims of the V pair: a store instruction spans 8 key pairs
+        const int kv0 = 2*(lt % (FS_TKEYS/2));      // its keys: kv0 and kv0 + 1
+        // a lane reads the cell of key lane % FS_TKEYS of a step; the units take theirs by shuffles
+        int cl_a, cl_b;
+        fs_frag<type_K, 16> fa[4], fb[4]; // K kk0, K kk0 + 8, V kv0, V kv0 + 1
+        uint8_t ma = 0, mb = 0;
+#define FS_LD_CELLS(C, CL)                                                                                              \
         {                                                                                                            \
-            const int c0_ = (C)*FS_TKEYS, nk_ = min(FS_TKEYS, n_u - c0_);                                            \
-            _Pragma("unroll") for (int j = 0; j < UPT; ++j) {                                                        \
-                const int it = lt + j*NL;                                                                            \
-                if (it < NK) {                                                                                       \
-                    F[j][0].load(Kh + (int64_t) cell[j][0]*nbk1, (it % GR)*16);                                      \
-                } else if (it < NU) {                                                                                \
-                    F[j][0].load(Vh + (int64_t) cell[j][0]*nbv1, ((it - NK) % GR)*16);                               \
-                    F[j][1].load(Vh + (int64_t) cell[j][1]*nbv1, ((it - NK) % GR)*16);                               \
-                }                                                                                                    \
-            }                                                                                                        \
-            MK = lt < nk_ ? um[c0_ + lt] : 0;                                                                        \
+            const int c0_ = min((C), n_c - 1)*FS_TKEYS, nk_ = min(FS_TKEYS, n_u - c0_);                              \
+            CL = uc[c0_ + min(lane % FS_TKEYS, nk_ - 1)];                                                            \
+        }
+#define FS_LD_ROWS(C, CL, F, MK)                                                                                        \
+        {                                                                                                            \
+            const int c0_ = min((C), n_c - 1)*FS_TKEYS, nk_ = min(FS_TKEYS, n_u - c0_);                              \
+            F[0].load(Kh + (int64_t) __shfl(CL, kk0,              WARP_SIZE)*nbk1, e0);                              \
+            F[1].load(Kh + (int64_t) __shfl(CL, kk0 + FS_TKEYS/2, WARP_SIZE)*nbk1, e0);                              \
+            F[2].load(Vh + (int64_t) __shfl(CL, kv0,              WARP_SIZE)*nbv1, ev0);                             \
+            F[3].load(Vh + (int64_t) __shfl(CL, kv0 + 1,          WARP_SIZE)*nbv1, ev0);                             \
+            MK = (C) < n_c && lt < nk_ ? um[c0_ + lt] : 0;                                                           \
         }
 #define FS_LD_STORE(ST, F, MK)                                                                                          \
         {                                                                                                            \
             if (lt < FS_TKEYS) {                                                                                     \
                 sm[ST][lt] = MK;                                                                                     \
             }                                                                                                        \
-            _Pragma("unroll") for (int j = 0; j < UPT; ++j) {                                                        \
-                const int it = lt + j*NL;                                                                            \
-                if (it < NK) {                                                                                       \
-                    const int key = it / GR, e0 = (it % GR)*16;                                                      \
-                    float x[16];                                                                                     \
-                    F[j][0].dequant(x);                                                                              \
-                    _Pragma("unroll") for (int h = 0; h < 2; ++h) {                                                  \
-                        gemm_wmma_half8 h8;                                                                          \
-                        _Pragma("unroll") for (int i = 0; i < 8; ++i) {                                              \
-                            h8[i] = (_Float16) x[8*h + i];                                                           \
-                        }                                                                                            \
-                        *(gemm_wmma_half8 *) (sk[ST] + key*LDK + e0 + 8*h) = h8;                                     \
+            _Pragma("unroll") for (int u = 0; u < 2; ++u) {                                                          \
+                float x[16];                                                                                         \
+                F[u].dequant(x);                                                                                     \
+                _Pragma("unroll") for (int h = 0; h < 2; ++h) {                                                      \
+                    gemm_wmma_half8 h8;                                                                              \
+                    _Pragma("unroll") for (int i = 0; i < 8; ++i) {                                                  \
+                        h8[i] = (_Float16) x[8*h + i];                                                               \
                     }                                                                                                \
-                } else if (it < NU) {                                                                                \
-                    const int kp = (it - NK) / GR, e0 = ((it - NK) % GR)*16;                                         \
-                    float x0[16], x1[16];                                                                            \
-                    F[j][0].dequant(x0);                                                                             \
-                    F[j][1].dequant(x1);                                                                             \
-                    _Pragma("unroll") for (int i = 0; i < 16; ++i) {                                                 \
-                        *(half2 *) (svt[ST] + (e0 + i)*LDV + 2*kp) = make_half2(x0[i], x1[i]);                       \
-                    }                                                                                                \
+                    *(gemm_wmma_half8 *) (sk[ST] + (kk0 + u*(FS_TKEYS/2))*LDK + e0 + 8*h) = h8;                      \
+                }                                                                                                    \
+            }                                                                                                        \
+            {                                                                                                        \
+                float x0[16], x1[16];                                                                                \
+                F[2].dequant(x0);                                                                                    \
+                F[3].dequant(x1);                                                                                    \
+                _Pragma("unroll") for (int i = 0; i < 16; ++i) {                                                     \
+                    *(half2 *) (svt[ST] + (ev0 + i + 2*(ev0/16))*LDV + kv0) = make_half2(x0[i], x1[i]);              \
                 }                                                                                                    \
             }                                                                                                        \
         }
-        if (n_c > 1) {
-            FS_LD_CELLS(1);
-            FS_LD_ROWS(1, fa, ma);
-        }
-        if (n_c > 2) {
-            FS_LD_CELLS(2);
-        }
+        FS_LD_CELLS(1, cl_a);
+        FS_LD_ROWS(1, cl_a, fa, ma);
+        FS_LD_CELLS(2, cl_a);
         // two steps per iteration, so that the fragment sets alternate without copies
-        for (int c = 0; c < n_c; c += 2) {
-            if (c + 2 < n_c) {
-                FS_LD_ROWS(c + 2, fb, mb);
-                if (c + 3 < n_c) {
-                    FS_LD_CELLS(c + 3);
-                }
-            }
-            if (c + 1 < n_c) {
-                FS_LD_STORE(1, fa, ma);
-            }
+        for (int c = 0; c < n_s; c += 2) {
+            FS_LD_ROWS(c + 2, cl_a, fb, mb);
+            FS_LD_CELLS(c + 3, cl_b);
+            FS_LD_STORE(1, fa, ma);
             gemm_wmma_lds_barrier();
-            if (c + 1 >= n_c) {
-                break;
-            }
-            if (c + 3 < n_c) {
-                FS_LD_ROWS(c + 3, fa, ma);
-                if (c + 4 < n_c) {
-                    FS_LD_CELLS(c + 4);
-                }
-            }
-            if (c + 2 < n_c) {
-                FS_LD_STORE(0, fb, mb);
-            }
+            FS_LD_ROWS(c + 3, cl_b, fa, ma);
+            FS_LD_CELLS(c + 4, cl_a);
+            FS_LD_STORE(0, fb, mb);
             gemm_wmma_lds_barrier();
         }
 #undef FS_LD_STORE
@@ -1193,7 +1172,7 @@ static __global__ void fs_attend_tiled(
     float m = -INFINITY;
     float l = 0.0f; // the lane's share of the row's sum
 
-    for (int c = 0; c < n_c; ++c) {
+    for (int c = 0; c < n_s; ++c) {
         const int st = c & 1;
         // S^T: keys hi + v of row q, in SP partial sums over the dim steps so the matrix instructions do not wait on each
         // other
@@ -1241,7 +1220,7 @@ static __global__ void fs_attend_tiled(
         // O^T += V^T P^T: dims mf*16 + hi + v of row q
 #pragma unroll
         for (int mf = 0; mf < D/16; ++mf) {
-            const gemm_wmma_half8 av = *(const gemm_wmma_half8 *) (svt[st] + (mf*16 + lane % 16)*LDV + hi);
+            const gemm_wmma_half8 av = *(const gemm_wmma_half8 *) (svt[st] + (mf*18 + lane % 16)*LDV + hi);
             o[mf] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(av, pf, o[mf]);
         }
         gemm_wmma_lds_barrier();
@@ -1382,7 +1361,7 @@ static void fs_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const 
             ggml_cuda_pool_alloc<uint8_t> umask(ctx.pool(), (size_t) tiles*n_ulist);
             ggml_cuda_pool_alloc<int32_t> ucount(ctx.pool(), tiles);
             fs_union<<<tiles, 256, 0, ctx.stream()>>>(idx, cnt, ucells.ptr, umask.ptr, ucount.ptr, Q->ne[1], n_kv_max, n_ulist);
-            fs_attend_tiled<D, G, type_K, type_V><<<dim3(tiles, K->ne[2]), 2*(FS_TILE*G/16)*WARP_SIZE, 0, ctx.stream()>>>(
+            fs_attend_tiled<D, G, type_K, type_V><<<dim3(tiles, K->ne[2]), (FS_TILE*G/16)*WARP_SIZE + FS_TLOAD, 0, ctx.stream()>>>(
                 (const char *) Q->data, (const char *) K->data, (const char *) V->data, ucells.ptr, umask.ptr, ucount.ptr,
                 (float *) dst->data, scale, Q->ne[1], Q->ne[2], n_ulist,
                 Q->nb[1], Q->nb[2], Q->nb[3], K->nb[1], K->nb[2], K->nb[3], V->nb[1], V->nb[2], V->nb[3]);
