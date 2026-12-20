@@ -104,14 +104,14 @@ bool ggml_cuda_moe_hc_supported(int64_t ncols, int64_t n_used) {
 }
 
 template <int ncols, int n_used, typename TE>
-static void moe_hc_launch(const ggml_cuda_moe_hc_args & a, cudaStream_t stream) {
+static void moe_hc_launch(const ggml_cuda_moe_hc_args & a, float4 * sd, float4 * dd, cudaStream_t stream) {
     auto kernel = a.dst ? (a.gated ? moe_hc_f32<ncols, n_used, true, true, TE> : moe_hc_f32<ncols, n_used, false, true, TE>) :
                           (a.gated ? moe_hc_f32<ncols, n_used, true, false, TE> : moe_hc_f32<ncols, n_used, false, false, TE>);
     kernel<<<a.sum->ne[2], ncols / 4, 0, stream>>>(a.experts->data,
             a.expert_scale ? (const float *) a.expert_scale->data : nullptr, (const float *) a.weights->data,
             (const float4 *) a.shared->data, (const float4 *) a.residual->data, (const float *) a.post->data,
-            a.norm_weight ? (const float4 *) a.norm_weight->data : nullptr, (float4 *) a.sum->data,
-            a.dst ? (float4 *) a.dst->data : nullptr, (int) a.sum->ne[1], a.eps, a.gate_in, a.gate_out);
+            a.norm_weight ? (const float4 *) a.norm_weight->data : nullptr, sd, dd, (int) a.sum->ne[1], a.eps, a.gate_in,
+            a.gate_out);
 }
 
 void ggml_cuda_op_moe_hc(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_hc_args & a) {
@@ -119,15 +119,42 @@ void ggml_cuda_op_moe_hc(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_hc
     const int64_t n_used = a.experts->ne[1];
     GGML_ASSERT(ggml_cuda_moe_hc_supported(ncols, n_used));
     cudaStream_t stream = ctx.stream();
+
+    // An output on memory of an input other than its exact residual alias, or the norm output on the sum's: the inputs
+    // are dead after this block in graph order, so the allocator may reuse them (the next block's norm on the previous
+    // combine, at the last layer of a graph that outputs every row), but other rows still read them. Such an output goes
+    // to a pool copy first, as in ggml_cuda_op_hc_post_rms_norm.
+    auto clashes = [&](const ggml_tensor * out) {
+        if (out->data != a.residual->data && ggml_cuda_tensors_overlap(out, a.residual)) {
+            return true;
+        }
+        for (const ggml_tensor * t : { a.experts, a.expert_scale, a.weights, a.shared, a.post, a.norm_weight }) {
+            if (t && ggml_cuda_tensors_overlap(out, t)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool stage_sum = clashes(a.sum), stage_dst = a.dst && (clashes(a.dst) || ggml_cuda_tensors_overlap(a.sum, a.dst));
+    ggml_cuda_pool_alloc<float> sum_copy(ctx.pool()), dst_copy(ctx.pool());
+    float4 * sd = (float4 *) (stage_sum ? sum_copy.alloc(ggml_nelements(a.sum)) : a.sum->data);
+    float4 * dd = !a.dst ? nullptr : (float4 *) (stage_dst ? dst_copy.alloc(ggml_nelements(a.dst)) : a.dst->data);
+
     if (a.experts_f16) {
         GGML_ASSERT(ncols == 2560 && n_used == 10);
-        moe_hc_launch<2560, 10, half>(a, stream);
+        moe_hc_launch<2560, 10, half>(a, sd, dd, stream);
     } else if (ncols == 2560) {
-        n_used == 10 ? moe_hc_launch<2560, 10, float>(a, stream) : moe_hc_launch<2560, 8, float>(a, stream);
+        n_used == 10 ? moe_hc_launch<2560, 10, float>(a, sd, dd, stream) : moe_hc_launch<2560, 8, float>(a, sd, dd, stream);
     } else {
-        n_used == 10 ? moe_hc_launch<2048, 10, float>(a, stream) : moe_hc_launch<2048, 8, float>(a, stream);
+        n_used == 10 ? moe_hc_launch<2048, 10, float>(a, sd, dd, stream) : moe_hc_launch<2048, 8, float>(a, sd, dd, stream);
     }
     CUDA_CHECK(cudaGetLastError());
+    if (stage_sum) {
+        CUDA_CHECK(cudaMemcpyAsync(a.sum->data, sd, ggml_nbytes(a.sum), cudaMemcpyDeviceToDevice, stream));
+    }
+    if (stage_dst) {
+        CUDA_CHECK(cudaMemcpyAsync(a.dst->data, dd, ggml_nbytes(a.dst), cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 bool ggml_cuda_hc_post_rms_norm_supported(int64_t ncols) {

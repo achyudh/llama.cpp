@@ -419,14 +419,8 @@ static bool ggml_cuda_moe_hc_memory_ok(const ggml_cuda_moe_hc_args & a) {
             return false;
         }
     }
-    for (const ggml_tensor * out : { a.sum, a.dst }) {
-        if (!out) { continue; }
-        if (out->data != a.residual->data && ggml_cuda_tensors_overlap(out, a.residual)) { return false; }
-        for (const ggml_tensor * t : { a.experts, a.expert_scale, a.weights, a.shared, a.post, a.norm_weight }) {
-            if (t && ggml_cuda_tensors_overlap(out, t)) { return false; }
-        }
-    }
-    return !a.dst || !ggml_cuda_tensors_overlap(a.sum, a.dst);
+    // an output on an input's memory goes through a pool copy (ggml_cuda_op_moe_hc)
+    return true;
 }
 
 // hc_post with an identity comb [behind its sigmoid gate chain] -> RMS_NORM -> MUL by the [ncols, hc] weight, the
