@@ -38,6 +38,7 @@ void ggml_cuda_exl3_stream_copy(ggml_backend_cuda_context & ctx, const ggml_tens
 #define EXL3_ROUTE_BLOCK       256 // assignments per block of the routing sort
 #define EXL3_ROUTE_MAX_EXPERTS 16384 // the histogram's LDS: a routed op on a MoE cache bank has one per slot
 #define EXL3_ROUTE_THREADS     1024
+#define EXL3_ROUTE_ORDER_CHUNKS 64 // chunks the routing plan sorts by tile size (more: tile order)
 
 // a chunk of the routed GEMM: its rows in the expert-sorted order and its tiles in the tile list
 struct ggml_cuda_routed_chunk {
@@ -714,8 +715,8 @@ static __device__ int exl3_block_scan(int v, int * tmp, int & total) {
 template<int BM>
 __launch_bounds__(EXL3_ROUTE_THREADS)
 static __global__ void exl3_route_plan(int32_t * block_count, int n_blocks, int32_t * offset, int32_t * chunk_tile0,
-                                       ggml_cuda_routed_chunk * chunks, int4 * tiles, int experts, int chunk_rows,
-                                       int max_chunks) {
+                                       ggml_cuda_routed_chunk * chunks, int4 * tiles, int32_t * order, int32_t * counters,
+                                       int experts, int chunk_rows, int max_chunks) {
     __shared__ int tmp[32];
     const int per = (experts + blockDim.x - 1) / blockDim.x;
     const int e0 = min(experts, int(threadIdx.x) * per), e1 = min(experts, e0 + per);
@@ -784,6 +785,36 @@ static __global__ void exl3_route_plan(int32_t * block_count, int n_blocks, int3
         } else {
             chunks[c] = {};
         }
+        counters[c] = 0;
+    }
+    // The GEMM blocks fetch a chunk's tiles largest first (in 16-row fragments): a counting sort per chunk. The order
+    // within a size is the LDS atomics' and does not matter: each tile keeps its own K order.
+    __shared__ int sizes[EXL3_ROUTE_ORDER_CHUNKS][BM / 16 + 1];
+    if (max_chunks > EXL3_ROUTE_ORDER_CHUNKS) {
+        for (int t = threadIdx.x; t < total_tiles; t += blockDim.x) {
+            order[t] = t - chunk_tile0[tiles[t].x / chunk_rows];
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < max_chunks * (BM / 16 + 1); i += blockDim.x) {
+        sizes[i / (BM / 16 + 1)][i % (BM / 16 + 1)] = 0;
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < total_tiles; t += blockDim.x) {
+        atomicAdd(&sizes[tiles[t].x / chunk_rows][BM / 16 - (tiles[t].y + 15) / 16], 1);
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < n_chunks; c += blockDim.x) {
+        for (int b = 0, first = chunk_tile0[c]; b <= BM / 16; ++b) {
+            const int count = sizes[c][b];
+            sizes[c][b] = first;
+            first += count;
+        }
+    }
+    __syncthreads();
+    for (int t = threadIdx.x; t < total_tiles; t += blockDim.x) {
+        const int c = tiles[t].x / chunk_rows;
+        order[atomicAdd(&sizes[c][BM / 16 - (tiles[t].y + 15) / 16], 1)] = t - chunk_tile0[c];
     }
 }
 
@@ -963,68 +994,94 @@ static __device__ __forceinline__ void exl3_gemm_tile(char * smem, const half * 
 }
 #endif // GGML_CUDA_GEMM_WMMA
 
-// The routed GEMM over one chunk of rows: block b computes column block b % (n / BN) of the chunk's tiles
-// b / (n / BN), b / (n / BN) + gridDim.x / (n / BN), ...; x holds the chunk's rotated rows.
+// a value every lane loaded from the same address: the tile fetch's atomic keeps the compiler from proving the tables
+// unchanged, so it would otherwise treat their loads, and the buffer descriptors made from them, as divergent
+static __device__ __forceinline__ int exl3_uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
+template<typename T>
+static __device__ __forceinline__ T * exl3_uniform(T * p) {
+    const uint64_t v = (uint64_t) p;
+    return (T *) (((uint64_t) (uint32_t) __builtin_amdgcn_readfirstlane(uint32_t(v >> 32)) << 32) |
+                  (uint32_t) __builtin_amdgcn_readfirstlane(uint32_t(v)));
+}
+
+// The routed GEMM over one chunk of rows: the blocks fetch units (a tile in the plan's order, a column block) from the
+// chunk's counter until none are left, so blocks that drew small tiles take more; x holds the chunk's rotated rows.
 template<int bits_x2, int BM, int NT, bool half_out = false>
 __launch_bounds__(NT)
 static __global__ void exl3_routed_gemm_decode(const half * __restrict__ xh, const uint32_t * __restrict__ packed,
                                                const half * __restrict__ svh, float * __restrict__ dst,
                                                const int4 * __restrict__ tiles, const int32_t * __restrict__ perm,
                                                const ggml_cuda_routed_chunk * __restrict__ chunk, int n, int k,
-                                               const int64_t * slots, int slot_stride, bool cache_order) {
+                                               const int64_t * slots, int slot_stride, bool cache_order,
+                                               const int32_t * __restrict__ order, int32_t * counter) {
 #ifdef GGML_CUDA_GEMM_WMMA
     using namespace gemm_wmma;
     __shared__ __attribute__((aligned(16))) char smem[exl3_gemm_smem<bits_x2, BM>()];
-    const int n_cb = n / BN, cb = blockIdx.x % n_cb;
-    const int tile0 = chunk->tile0, n_tiles = chunk->tiles, row0 = chunk->row0;
+    __shared__ int s_unit;
+    const int n_cb = n / BN;
+    const int tile0 = exl3_uniform(chunk->tile0), n_tiles = exl3_uniform(chunk->tiles), row0 = exl3_uniform(chunk->row0);
     const size_t bank_words = size_t(k / 16) * (n / 16) * (4 * bits_x2);
-    for (int t = blockIdx.x / n_cb; t < n_tiles; t += gridDim.x / n_cb) {
-        const int4 tile = tiles[tile0 + t];
+    for (;;) {
+        if (threadIdx.x == 0) { s_unit = atomicAdd(counter, 1); }
+        __syncthreads();
+        const int unit = exl3_uniform(s_unit);
+        if (unit >= n_tiles * n_cb) { break; }
+        const int t = exl3_uniform(order[tile0 + unit / n_cb]), cb = unit % n_cb;
+        int4 tile = tiles[tile0 + t];
+        tile = make_int4(exl3_uniform(tile.x), exl3_uniform(tile.y), 0, exl3_uniform(tile.w));
         const int64_t * slot = slots ? slots + size_t(tile.w)*slot_stride : nullptr;
-        const uint32_t * bank = slot ? (const uint32_t *) slot[0] : packed + size_t(tile.w) * bank_words;
-        const half * scales = slot ? (const half *) slot[2] : svh + size_t(tile.w) * n;
+        const uint32_t * bank = exl3_uniform(slot ? (const uint32_t *) slot[0] : packed + size_t(tile.w) * bank_words);
+        const half * scales = exl3_uniform(slot ? (const half *) slot[2] : svh + size_t(tile.w) * n);
         // Cache slots must not change the K accumulation order.
         exl3_gemm_tile<bits_x2, BM, NT, half_out>(smem, xh + size_t(tile.x - row0) * k, bank, scales, dst, perm + tile.x, tile.y, n, k, cb * BN,
                                         cache_order ? cb : (tile0 + t) * n_cb + cb);
         gemm_wmma_lds_barrier();
     }
 #else
-    GGML_UNUSED_VARS(xh, packed, svh, dst, tiles, perm, chunk, n, k, slots, slot_stride, cache_order);
+    GGML_UNUSED_VARS(xh, packed, svh, dst, tiles, perm, chunk, n, k, slots, slot_stride, cache_order, order, counter);
     NO_DEVICE_CODE;
 #endif
 }
 
-// exl3_routed_gemm_decode for a routed pair (ggml_cuda_op_exl3_routed_pair): block b computes column block b % (n / BN)
-// of bank b / (n / BN) % 2 for the chunk's tiles b / (2n / BN), ...; each tile keeps the K order (vb) it has alone.
+// exl3_routed_gemm_decode for a routed pair (ggml_cuda_op_exl3_routed_pair): unit u is column block u % (n / BN) of bank
+// u / (n / BN) % 2 for tile u / (2n / BN) in the plan's order; each tile keeps the K order (vb) it has alone.
 template<int bits_x2, int BM, int NT>
 __launch_bounds__(NT)
 static __global__ void exl3_routed_gemm_decode_pair(ggml_cuda_exl3_args a, ggml_cuda_exl3_args b, const int4 * __restrict__ tiles,
-                                                    const ggml_cuda_routed_chunk * __restrict__ chunk, bool cache_order) {
+                                                    const ggml_cuda_routed_chunk * __restrict__ chunk, bool cache_order,
+                                                    const int32_t * __restrict__ order, int32_t * counter) {
 #ifdef GGML_CUDA_GEMM_WMMA
     using namespace gemm_wmma;
     __shared__ __attribute__((aligned(16))) char smem[exl3_gemm_smem<bits_x2, BM>()];
+    __shared__ int s_unit;
     const int n = a.n, k = a.k;
-    const int n_cb = n / BN, cb = blockIdx.x % n_cb;
-    const bool second = blockIdx.x / n_cb % 2;
-    const half * xh = (const half *) (second ? b.xh : a.xh);
-    const uint32_t * packed = second ? b.packed : a.packed;
-    const half * svh = second ? b.svh : a.svh;
-    float * dst = second ? b.dst : a.dst;
-    const int64_t * slots = second ? b.slots : a.slots;
-    const int slot_stride = second ? b.slot_stride : a.slot_stride;
-    const int tile0 = chunk->tile0, n_tiles = chunk->tiles, row0 = chunk->row0;
+    const int n_cb = n / BN;
+    const int tile0 = exl3_uniform(chunk->tile0), n_tiles = exl3_uniform(chunk->tiles), row0 = exl3_uniform(chunk->row0);
     const size_t bank_words = size_t(k / 16) * (n / 16) * (4 * bits_x2);
-    for (int t = blockIdx.x / (2 * n_cb); t < n_tiles; t += gridDim.x / (2 * n_cb)) {
-        const int4 tile = tiles[tile0 + t];
+    for (;;) {
+        if (threadIdx.x == 0) { s_unit = atomicAdd(counter, 1); }
+        __syncthreads();
+        const int unit = exl3_uniform(s_unit);
+        if (unit >= n_tiles * 2 * n_cb) { break; }
+        const int t = exl3_uniform(order[tile0 + unit / (2 * n_cb)]), cb = unit % n_cb;
+        const bool second = unit / n_cb % 2;
+        const half * xh = (const half *) (second ? b.xh : a.xh);
+        const uint32_t * packed = second ? b.packed : a.packed;
+        const half * svh = second ? b.svh : a.svh;
+        float * dst = second ? b.dst : a.dst;
+        const int64_t * slots = second ? b.slots : a.slots;
+        const int slot_stride = second ? b.slot_stride : a.slot_stride;
+        int4 tile = tiles[tile0 + t];
+        tile = make_int4(exl3_uniform(tile.x), exl3_uniform(tile.y), 0, exl3_uniform(tile.w));
         const int64_t * slot = slots ? slots + size_t(tile.w)*slot_stride : nullptr;
-        const uint32_t * bank = slot ? (const uint32_t *) slot[0] : packed + size_t(tile.w) * bank_words;
-        const half * scales = slot ? (const half *) slot[2] : svh + size_t(tile.w) * n;
+        const uint32_t * bank = exl3_uniform(slot ? (const uint32_t *) slot[0] : packed + size_t(tile.w) * bank_words);
+        const half * scales = exl3_uniform(slot ? (const half *) slot[2] : svh + size_t(tile.w) * n);
         exl3_gemm_tile<bits_x2, BM, NT>(smem, xh + size_t(tile.x - row0) * k, bank, scales, dst, a.perm + tile.x, tile.y, n, k, cb * BN,
                                         cache_order ? cb : (tile0 + t) * n_cb + cb);
         gemm_wmma_lds_barrier();
     }
 #else
-    GGML_UNUSED_VARS(a, b, tiles, chunk, cache_order);
+    GGML_UNUSED_VARS(a, b, tiles, chunk, cache_order, order, counter);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1066,7 +1123,8 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const size_t o_offset = size_t(n_blocks) * experts, o_perm = o_offset + experts + 1;
     const size_t o_tile0 = o_perm + assignments, o_chunks = (o_tile0 + max_chunks + 1 + 3) / 4 * 4;
     const size_t o_tiles = o_chunks + size_t(max_chunks) * sizeof(ggml_cuda_routed_chunk) / sizeof(int32_t);
-    ggml_cuda_pool_alloc<int32_t> ws(ctx.pool(), o_tiles + size_t(max_tiles) * 4);
+    const size_t o_order = o_tiles + size_t(max_tiles) * 4, o_counters = o_order + max_tiles;
+    ggml_cuda_pool_alloc<int32_t> ws(ctx.pool(), o_counters + max_chunks);
     const int32_t * ids = (const int32_t *) dst->src[4]->data;
     ggml_cuda_routed_chunk * chunks = (ggml_cuda_routed_chunk *) (ws.get() + o_chunks);
     int4 * tiles = (int4 *) (ws.get() + o_tiles);
@@ -1076,7 +1134,8 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     exl3_route_hist<<<n_blocks, EXL3_ROUTE_BLOCK, experts * sizeof(int32_t), stream>>>(ids, ws.get(), (uint32_t *) dst->data,
         second ? (uint32_t *) second->data : nullptr, assignments, experts, n, half_out);
     exl3_route_plan<BM><<<1, EXL3_ROUTE_THREADS, 0, stream>>>(ws.get(), n_blocks, ws.get() + o_offset, ws.get() + o_tile0,
-                                                              chunks, tiles, experts, chunk_rows, max_chunks);
+                                                              chunks, tiles, ws.get() + o_order, ws.get() + o_counters,
+                                                              experts, chunk_rows, max_chunks);
     exl3_route_place<<<n_blocks, EXL3_ROUTE_BLOCK, 0, stream>>>(ids, ws.get(), ws.get() + o_offset, ws.get() + o_perm,
                                                                  assignments, experts);
 
@@ -1102,8 +1161,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         exl3_slot_args(args2, second);
     }
     const int input_blocks = (xh_rows + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS;
-    // the GEMM blocks loop over the chunk's tiles, about 16 blocks per WGP (nsm counts WGPs; 4 were 2-7% slower, 32
-    // no faster)
+    // about 16 GEMM blocks per WGP (nsm counts WGPs); the ones past the resident blocks find no units left
     const int n_cb = n / BN;
     const int blocks = n_cb * std::max(1, std::min(max_tiles, 16 * ggml_cuda_info().devices[ctx.device].nsm / n_cb));
     const bool cache_order = ggml_get_op_params_i32(dst, 1) != 0;
@@ -1118,7 +1176,7 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             }
             switch (args.bits_x2) {
 #define EXL3_ROUTED_CASE(B) case B: \
-                exl3_routed_gemm_decode_pair<B, BM, NT><<<blocks2, NT, 0, stream>>>(args, args2, tiles, chunks + c, cache_order); break;
+                exl3_routed_gemm_decode_pair<B, BM, NT><<<blocks2, NT, 0, stream>>>(args, args2, tiles, chunks + c, cache_order, ws.get() + o_order, ws.get() + o_counters + c); break;
                 EXL3_ROUTED_CASE(7) EXL3_ROUTED_CASE(8) EXL3_ROUTED_CASE(10) EXL3_ROUTED_CASE(12) EXL3_ROUTED_CASE(14) EXL3_ROUTED_CASE(16)
 #undef EXL3_ROUTED_CASE
                 default: GGML_ABORT("Unsupported EXL3 rate");
@@ -1138,8 +1196,8 @@ static void exl3_routed_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         }
         switch (args.bits_x2) {
 #define EXL3_ROUTED_CASE(B) case B: \
-            if (half_out) { exl3_routed_gemm_decode<B, BM, NT, true><<<blocks, NT, 0, stream>>>(xh.get(), args.packed, args.svh, args.dst, tiles, args.perm, chunks + c, n, k, args.slots, args.slot_stride, cache_order); } \
-            else { exl3_routed_gemm_decode<B, BM, NT><<<blocks, NT, 0, stream>>>(xh.get(), args.packed, args.svh, args.dst, tiles, args.perm, chunks + c, n, k, args.slots, args.slot_stride, cache_order); } break;
+            if (half_out) { exl3_routed_gemm_decode<B, BM, NT, true><<<blocks, NT, 0, stream>>>(xh.get(), args.packed, args.svh, args.dst, tiles, args.perm, chunks + c, n, k, args.slots, args.slot_stride, cache_order, ws.get() + o_order, ws.get() + o_counters + c); } \
+            else { exl3_routed_gemm_decode<B, BM, NT><<<blocks, NT, 0, stream>>>(xh.get(), args.packed, args.svh, args.dst, tiles, args.perm, chunks + c, n, k, args.slots, args.slot_stride, cache_order, ws.get() + o_order, ws.get() + o_counters + c); } break;
             EXL3_ROUTED_CASE(7) EXL3_ROUTED_CASE(8) EXL3_ROUTED_CASE(10) EXL3_ROUTED_CASE(12) EXL3_ROUTED_CASE(14) EXL3_ROUTED_CASE(16)
 #undef EXL3_ROUTED_CASE
             default: GGML_ABORT("Unsupported EXL3 rate");
