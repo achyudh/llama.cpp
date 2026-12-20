@@ -586,9 +586,11 @@ static int ggml_cuda_try_fuse_rdna4_first(ggml_backend_cuda_context * cuda_ctx, 
 static int ggml_cuda_try_fuse_rdna4_matmul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
 
-    // two adjacent dense EXL3 projections of one input, separated only by views (build_lora_mm reshapes), run grouped
+    // two adjacent dense EXL3 projections of one input, separated only by views (build_lora_mm reshapes), run grouped;
+    // above 8 rows with one input pass for both
+    const bool wide = node->op == GGML_OP_MUL_MAT_EXL3 && node->ne[1] > 8;
     if (node->op == GGML_OP_MUL_MAT_EXL3 && !node->src[4] &&
-            node->ne[1] >= 1 && node->ne[1] <= 5 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            ((node->ne[1] >= 1 && node->ne[1] <= 5) || wide) && node->ne[2] == 1 && node->ne[3] == 1 &&
             cuda_ctx->stream_context().concurrent_events.empty()) {
         int next = i + 1;
         while (next < cgraph->n_nodes && next <= i + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[next])) { ++next; }
@@ -601,7 +603,8 @@ static int ggml_cuda_try_fuse_rdna4_matmul(ggml_backend_cuda_context * cuda_ctx,
                         !ggml_cuda_check_fusion_memory_ranges(cgraph, i, next - i + 1, outputs, 2)) {
                     return ggml_cuda_fusion_layout_fallback("EXL3 pair", node, "overlap or memory ranges");
                 }
-                if (ggml_cuda_op_exl3_pair(*cuda_ctx, node, cgraph->nodes[next])) {
+                if (wide ? ggml_cuda_op_exl3_dense_pair(*cuda_ctx, node, cgraph->nodes[next]) :
+                           ggml_cuda_op_exl3_pair(*cuda_ctx, node, cgraph->nodes[next])) {
                     return next - i;
                 }
             }

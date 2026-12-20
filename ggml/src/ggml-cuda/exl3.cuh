@@ -11,6 +11,8 @@ void ggml_cuda_op_mul_mat_exl3(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // two dense 1-5 row projections of the same input in one grouped launch sequence; false (nothing done) if they do not
 // qualify
 bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
+// two dense EXL3 projections above 8 rows of one input with one input pass (false: they do not qualify, nothing done)
+bool ggml_cuda_op_exl3_dense_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
 // an EXL3 projection above 8 rows whose input is the SwiGLU glu (split, or the two halves of one tensor), computed in
 // its input transform; false (nothing done) if they do not qualify
 bool ggml_cuda_op_mul_mat_exl3_swiglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * glu);

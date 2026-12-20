@@ -244,6 +244,34 @@ static __global__ void exl3_routed_input_swiglu(ggml_cuda_exl3_args a, const ggm
     }
 }
 
+// The input transforms of two dense banks of one input above 8 rows (ggml_cuda_op_exl3_dense_pair): each input element
+// is read once for both rotations, which repeat exl3_transform_row's expressions, into rows of a.xh and b.xh.
+static __global__ void exl3_transform_dense_pair(ggml_cuda_exl3_args a, ggml_cuda_exl3_args b) {
+    const int row = blockIdx.y * EXL3_TRANSFORM_ROWS + threadIdx.x / 32;
+    if (row >= a.assignments) {
+        return;
+    }
+    const int width = a.k;
+    const int lane = threadIdx.x % 32;
+    const int base = blockIdx.x * 128;
+    float va[4], vb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = base + j * 32 + lane;
+        const float x = a.x[size_t(row) * width + col];
+        va[j] = x * __half2float(a.suh[col]);
+        vb[j] = x * __half2float(b.suh[col]);
+    }
+    ggml_cuda_hadamard128(va, lane);
+    ggml_cuda_hadamard128(vb, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = base + j * 32 + lane;
+        ((half *) a.xh)[size_t(row) * width + col] = (half) (va[j] * 0.08838834764831844f);
+        ((half *) b.xh)[size_t(row) * width + col] = (half) (vb[j] * 0.08838834764831844f);
+    }
+}
+
 template<int bits_x2>
 static __global__ void exl3_matrix_f32(ggml_cuda_exl3_args a) {
     __shared__ float partial[8][16];
@@ -1246,20 +1274,25 @@ bool ggml_cuda_op_exl3_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, gg
 // Dense banks above 8 rows: rotate the rows to FP16, decode the bank to FP16 in column chunks and multiply with FP32
 // accumulation; the GEMM applies the output rotation and scale. With up, the input is a gate (1: SwiGLU, 2: sigmoid) of
 // gate and up (rows x_stride apart, 0: k).
+// With rotated, the rows are already rotated (exl3_transform_dense_pair).
 static void exl3_dense_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * gate = nullptr,
-                            const float * up = nullptr, int64_t x_stride = 0, int kind = 1) {
+                            const float * up = nullptr, int64_t x_stride = 0, int kind = 1, const half * rotated = nullptr) {
     const int k = dst->src[2]->ne[0], n = dst->ne[0], assignments = dst->ne[1] * dst->ne[2];
     // Rotate the rows to FP16, decode the bank to FP16 in column chunks and multiply with FP32 accumulation; the
     // GEMM applies the output rotation and scale.
-    ggml_cuda_pool_alloc<half> xh(ctx.pool(), size_t(assignments) * k);
+    ggml_cuda_pool_alloc<half> xh(ctx.pool());
+    if (!rotated) {
+        xh.alloc(size_t(assignments) * k);
+    }
     const int chunk = std::min(n, std::max(128, int((64ll << 20) / (2ll * k)) / 128 * 128));
     ggml_cuda_pool_alloc<half> w(ctx.pool(), size_t(chunk) * k);
     ggml_cuda_exl3_args args = {
         (const uint32_t *) dst->src[0]->data, (const half *) dst->src[2]->data, (const half *) dst->src[3]->data,
-        (const float *) dst->src[1]->data, nullptr, (float *) dst->data, xh.get(), (float *) dst->data, k, n, 1,
+        (const float *) dst->src[1]->data, nullptr, (float *) dst->data, rotated ? (void *) rotated : xh.get(), (float *) dst->data, k, n, 1,
         assignments, 1, int(dst->src[1]->ne[1]), ggml_get_op_params_i32(dst, 0)};
     cudaStream_t stream = ctx.stream();
-    if (up) {
+    if (rotated) {
+    } else if (up) {
         args.x = gate;
         args.x_stride = x_stride;
         const dim3 grid(k / 128, (assignments + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS);
@@ -1276,12 +1309,46 @@ static void exl3_dense_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         exl3_decode_f16_launch(args, w.get(), n0, n_cols, stream);
         const int blocks = n_cols / gemm_wmma::BN * ((assignments + 127) / 128);
         // X straight to registers (gemm_f16_wmma_dtv), 3-10% faster than through LDS and the same arithmetic
-        gemm_f16_wmma_dtv<128><<<blocks, gemm_wmma::THREADS, 0, stream>>>(xh.get(), w.get(), args.svh, args.dst,
+        gemm_f16_wmma_dtv<128><<<blocks, gemm_wmma::THREADS, 0, stream>>>((const half *) args.xh, w.get(), args.svh, args.dst,
                                                                         assignments, n, k, n0);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 #endif
+
+// Two dense projections above 8 rows of one input (e.g. a GDN layer's qkv and z): one input pass reads it for both
+// rotations, then each runs its GEMM as exl3_dense_gemm does. Returns false, having done nothing, when they do not
+// qualify; the caller then runs them separately.
+bool ggml_cuda_op_exl3_dense_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
+#ifdef GGML_USE_HIP
+    if (a->src[1]->data != b->src[1]->data || !ggml_are_same_shape(a->src[1], b->src[1]) || a->ne[1] != b->ne[1] ||
+            a->src[2]->ne[0] != b->src[2]->ne[0]) {
+        return false;
+    }
+    for (const auto * t : {a, b}) {
+        if (t->src[4] || t->src[5] || t->src[6] || t->src[7] || !ggml_is_contiguous(t) || !ggml_is_contiguous(t->src[1]) ||
+                t->ne[1] <= 8 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_cuda_supports_exl3(t, ggml_cuda_info().devices[ctx.device].cc)) {
+            return false;
+        }
+    }
+    const int k = a->src[2]->ne[0], rows = a->ne[1];
+    ggml_cuda_pool_alloc<half> xa(ctx.pool(), size_t(rows) * k), xb(ctx.pool(), size_t(rows) * k);
+    auto args = [&](ggml_tensor * t, half * xh) {
+        return ggml_cuda_exl3_args {
+            (const uint32_t *) t->src[0]->data, (const half *) t->src[2]->data, (const half *) t->src[3]->data,
+            (const float *) t->src[1]->data, nullptr, (float *) t->data, xh, nullptr, k, int(t->ne[0]), 1, rows, 1,
+            int(t->src[1]->ne[1]), ggml_get_op_params_i32(t, 0)};
+    };
+    const dim3 grid(k / 128, (rows + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS);
+    exl3_transform_dense_pair<<<grid, 32 * EXL3_TRANSFORM_ROWS, 0, ctx.stream()>>>(args(a, xa.get()), args(b, xb.get()));
+    exl3_dense_gemm(ctx, a, nullptr, nullptr, 0, 1, xa.get());
+    exl3_dense_gemm(ctx, b, nullptr, nullptr, 0, 1, xb.get());
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(a); GGML_UNUSED(b);
+    return false;
+#endif
+}
 
 // The SwiGLU glu (GGML_GLU_OP_SWIGLU, split or the two halves of one tensor) of the input of an EXL3 projection above
 // 8 rows, computed by the projection's input transform instead of a separate pass. The arithmetic is the separate

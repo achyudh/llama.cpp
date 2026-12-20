@@ -334,6 +334,31 @@ struct test_mul_mat_exl3 : public test_case {
     }
 };
 
+// two adjacent dense projections of one input (a GDN layer's qkv and z), concatenated: above 8 rows the ROCm backend
+// rotates the input once for both (ggml_cuda_op_exl3_dense_pair)
+struct test_mul_mat_exl3_dense_pair : public test_case {
+    const int bits_x2, rows, n0, n1, k;
+
+    test_mul_mat_exl3_dense_pair(int bits_x2, int rows, int n0, int n1, int k) : bits_x2(bits_x2), rows(rows), n0(n0), n1(n1), k(k) {}
+
+    std::string vars() override { return VARS_TO_STR5(bits_x2, rows, n0, n1, k); }
+
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 2ull * k * (n0 + n1) * rows; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, rows);
+        ggml_tensor * out[2];
+        for (int i = 0; i < 2; ++i) {
+            const int n = i ? n1 : n0;
+            auto * p = ggml_new_tensor_3d(ctx, GGML_TYPE_I16, (int64_t) (k / 16) * (n / 16) * 8 * bits_x2, 1, 1);
+            auto * su = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, k, 1);
+            auto * sv = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n, 1);
+            out[i] = ggml_mul_mat_exl3(ctx, p, su, sv, x, nullptr, bits_x2);
+        }
+        return ggml_concat(ctx, out[0], out[1], 0);
+    }
+};
+
 // a MoE layer's routed gate and up projections of one input and routing as one paired op (ggml_mul_mat_exl3_pair)
 struct test_mul_mat_exl3_routed_pair : public test_mul_mat_exl3 {
     test_mul_mat_exl3_routed_pair(int bits_x2, int rows, int n, int k, int experts, int used)
@@ -613,6 +638,14 @@ static void add_test_cases_rdna4_eval(std::vector<std::unique_ptr<test_case>> & 
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 700, 640, 2560, 64, 10));
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(16, 300, 256, 128, 16, 4));
     test_cases.emplace_back(new test_mul_mat_exl3_routed_pair(8, 300, 256, 128, 3000, 10));
+
+    for (int rows : {9, 300, 4096}) {
+        test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(8, rows, 256, 256, 256));
+        test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(7, rows, 384, 128, 640));
+    }
+    for (int bits_x2 : {12, 16}) {
+        test_cases.emplace_back(new test_mul_mat_exl3_dense_pair(bits_x2, 33, 256, 512, 256));
+    }
 
     for (int64_t nrows : {1, 5, 8, 9}) {
         test_cases.emplace_back(new test_sigmoid_mul_add(2560, nrows));
