@@ -221,7 +221,7 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context & ctx, const ggml
     return pre_idx - i;
 }
 
-// The down projection of a Flash-Next hyper-connection mix, MUL_MAT(w_down, x) -> SCALE -> UNARY(SILU), and the inject
+// The down projection of a hyper-connection mix, MUL_MAT(w_down, x) -> SCALE -> UNARY(SILU), and the inject
 // projection MUL_MAT(w_inject, x) of the same normed input in one launch at 1-5 columns (ggml_cuda_op_hc_down_inject).
 // The model builds the inject projection after the gated mix; graph_optimize moves it in after the down projection,
 // before allocation, so the node order is MUL_MAT, MUL_MAT, SCALE, UNARY.
@@ -234,9 +234,11 @@ static bool ggml_cuda_is_hc_down_inject(const ggml_tensor * down, const ggml_ten
     const ggml_tensor * wd = down->src[0];
     const ggml_tensor * wi = inject->src[0];
     const ggml_tensor * x  = down->src[1];
-    return (wd->type == GGML_TYPE_F16 || wd->type == GGML_TYPE_Q8_0) && wi->type == GGML_TYPE_F16 && wd->ne[0] == 10240 && wd->ne[1] == 320 &&
-        wi->ne[0] == 10240 && wi->ne[1] >= 1 && wi->ne[1] <= 8 && x->ne[1] >= 1 && x->ne[1] <= 5 && x->ne[2] == 1 &&
-        x->ne[3] == 1;
+    // Flash-Next 10240 -> 320 (F16 or Q8_0), Qwen4-35B-A3B 8192 -> 256 (F16)
+    const bool shape = (wd->ne[0] == 10240 && wd->ne[1] == 320 && (wd->type == GGML_TYPE_F16 || wd->type == GGML_TYPE_Q8_0)) ||
+        (wd->ne[0] == 8192 && wd->ne[1] == 256 && wd->type == GGML_TYPE_F16);
+    return shape && wi->type == GGML_TYPE_F16 && wi->ne[0] == wd->ne[0] && wi->ne[1] >= 1 && wi->ne[1] <= 8 &&
+        x->ne[1] >= 1 && x->ne[1] <= 5 && x->ne[2] == 1 && x->ne[3] == 1;
 }
 
 static int ggml_cuda_try_fuse_hc_down_inject(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
