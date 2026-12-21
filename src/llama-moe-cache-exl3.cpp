@@ -130,7 +130,8 @@ private:
         size_t                   host_bytes = 0;
         std::vector<int64_t>     table;      // [n_slots][n_cols] slot addresses
         std::vector<uint64_t>    generation; // [n_slots] fills given out
-        std::vector<uint8_t>     ticketed;   // [n_slots] holds a ticket this step
+        std::vector<uint8_t>     ticketed;   // [n_slots] holds a ticket this step and is not published
+        size_t                   step_misses = 0; // distinct misses of the last resolving step
         moe_cache_lru            lru;
         llama_moe_cache_lru_active act{lru};
     };
@@ -495,22 +496,66 @@ void llama_moe_cache_exl3_impl::prepare() {
     for (auto & gp : groups) {
         group & g = *gp;
         std::fill(g.ticketed.begin(), g.ticketed.end(), 0);
-        const size_t budget = fill_budget/n_layers*g.layers.size();
-        const size_t count  = std::min<size_t>(g.act.n_active, budget/g.expert_bytes);
+        // the tickets follow the group's misses of the last step, between half and twice its share of the budget: a
+        // budget fixed for one model starves the misses of another (replays: Flash-Next 72.3 -> 74.3 % hits, Qwen4-35B-A3B
+        // 81.0 -> 81.8 %, together with the dealing below)
+        const size_t budget = fill_budget/n_layers*g.layers.size()/g.expert_bytes;
+        const size_t want   = g.step_misses ? std::clamp(g.step_misses, budget/2, 2*budget) : budget;
+        const size_t count  = std::min<size_t>(g.act.n_active, want);
+        g.step_misses = 0;
         g.act.ordered_victims(count, victims);
+        // each layer's number of tickets, dealt round-robin from a rotating start
+        std::vector<int32_t> quota(g.layers.size(), 0);
+        for (size_t j = 0; j < victims.size(); ++j) {
+            int32_t & q = quota[(step*victims.size() + j) % g.layers.size()];
+            q = std::min<int32_t>(q + 1, GGML_MOE_RESOLVE_MAX_IDS);
+        }
         for (int32_t il : g.layers) {
             layers[il].tickets.clear();
         }
+        // A victim holding an expert of an earlier layer (or none) stays published: the layer that fills it runs after
+        // that layer's projections have read it. So the layers, in graph order, take such victims first from a pool that
+        // grows with each layer; the victims left over are not published this step.
+        std::vector<int32_t> order(victims.size());
         for (size_t j = 0; j < victims.size(); ++j) {
-            const int32_t il = g.layers[(step*victims.size() + j) % g.layers.size()];
+            order[j] = (int32_t) j;
+        }
+        auto victim_layer = [&](int32_t j) {
+            const int32_t key = g.lru.key_of[victims[j]];
+            return key < 0 ? -1 : g.lru.key_layer(key);
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return victim_layer(a) < victim_layer(b); });
+        std::vector<uint8_t> taken(victims.size(), 0);
+        auto give = [&](size_t li, int32_t j, bool dark) {
+            const int32_t il = g.layers[li], slot = victims[j];
             auto & tickets = layers[il].tickets;
-            if (tickets.size() == GGML_MOE_RESOLVE_MAX_IDS) {
-                continue;
-            }
-            const int32_t slot = victims[j];
             ticket_order.emplace_back(il, (int32_t) tickets.size());
             tickets.push_back({ g.lru.key_of[slot], slot, ++g.generation[slot] });
-            g.ticketed[slot] = 1;
+            g.ticketed[slot] = dark;
+            taken[j] = 1;
+        };
+        std::vector<int32_t> pool;
+        size_t next = 0;
+        for (size_t li = 0; li < g.layers.size(); ++li) {
+            while (next < order.size() && victim_layer(order[next]) < g.layers[li]) {
+                pool.push_back(order[next++]);
+            }
+            for (int32_t q = 0; q < quota[li] && !pool.empty(); ++q) {
+                give(li, pool.back(), false);
+                pool.pop_back();
+            }
+        }
+        size_t rest = 0;
+        for (size_t li = 0; li < g.layers.size(); ++li) {
+            for (int32_t q = (int32_t) layers[g.layers[li]].tickets.size(); q < quota[li]; ++q) {
+                while (rest < order.size() && taken[order[rest]]) {
+                    ++rest;
+                }
+                if (rest == order.size()) {
+                    break;
+                }
+                give(li, order[rest], true);
+            }
         }
     }
     for (size_t il = 0; il < layers.size(); ++il) {
@@ -683,7 +728,7 @@ void llama_moe_cache_exl3_impl::end_step(ggml_cgraph * graph) {
                 continue;
             }
             g.lru.seen[e] = g.lru.seen_gen;
-            l.published[e] >= 0 ? n_hits++ : n_misses++;
+            l.published[e] >= 0 ? n_hits++ : (n_misses++, g.step_misses++);
             const int32_t key = g.lru.make_key((int32_t) il, e);
             g.lru.use((int32_t) il, key);
             if (l.map[e] < g.n_slots && g.act.active[l.map[e]]) {
