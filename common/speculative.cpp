@@ -2237,14 +2237,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!is_mem_shared) {
             batch.clear();
 
+            // a sequence that starts over at pos 0 has no previous row or deferred draft catch-up
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
+                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                    defer_next[seq_id] = false;
+                    defer_cur[seq_id]  = false;
+                    defer_rows[seq_id].clear();
+                    defer_keep[seq_id] = -1;
+                }
+            }
+
             if (defer_catchup) {
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     const bool in_batch = i_batch_beg[seq_id] >= 0;
 
                     take_deferred(seq_id, in_batch ? batch_in.tokens[i_batch_beg[seq_id]].pos[0] : std::numeric_limits<llama_pos>::max());
 
-                    // the batch that verifies this seq's draft: a few text tokens
-                    defer_cur[seq_id] = in_batch && defer_next[seq_id] && batch_in.has_token() &&
+                    // the batch that verifies this seq's draft: a few text tokens (never mixed with embeddings)
+                    bool text_only = true;
+                    if (in_batch && batch_in.has_embd()) {
+                        for (int k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                            if (batch_in.tokens[k].seq_id == seq_id && batch_in.tokens[k].id == LLAMA_TOKEN_NULL) {
+                                text_only = false;
+                                break;
+                            }
+                        }
+                    }
+                    defer_cur[seq_id] = in_batch && defer_next[seq_id] && batch_in.has_token() && text_only &&
                         i_batch_end[seq_id] - i_batch_beg[seq_id] < n_defer_max;
                     if (in_batch) {
                         defer_next[seq_id] = false;
@@ -2269,13 +2289,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            // a sequence that starts over at pos 0 has no previous row: pair it with zeros, as on the first request,
-            // not with the last row of the request before
-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
-                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
-                }
-            }
 
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
