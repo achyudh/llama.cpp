@@ -559,6 +559,19 @@ void llama_moe_cache_exl3_impl::prepare() {
                 give(li, order[rest], true);
             }
         }
+        // graph-levels overlaps same-layer gate/up/down fills: ticket slots must be unique per group,
+        // and non-dark tickets may only hold empty or earlier-layer experts
+        std::vector<int32_t> check_slots;
+        for (int32_t il : g.layers) {
+            for (const ticket & t : layers[il].tickets) {
+                check_slots.push_back(t.slot);
+                if (!g.ticketed[t.slot]) {
+                    GGML_ASSERT(t.key < 0 || g.lru.key_layer(t.key) < il);
+                }
+            }
+        }
+        std::sort(check_slots.begin(), check_slots.end());
+        GGML_ASSERT(std::adjacent_find(check_slots.begin(), check_slots.end()) == check_slots.end());
     }
     for (size_t il = 0; il < layers.size(); ++il) {
         layer & l = layers[il];
@@ -569,6 +582,7 @@ void llama_moe_cache_exl3_impl::prepare() {
         for (int32_t e = 0; e < n_expert; ++e) {
             const int32_t slot = l.map[e];
             l.published[e] = slot < g.n_slots && g.act.active[slot] && !g.ticketed[slot] ? slot : -1;
+            GGML_ASSERT(l.published[e] < 0 || !g.ticketed[l.published[e]]);
         }
         publish(il);
 

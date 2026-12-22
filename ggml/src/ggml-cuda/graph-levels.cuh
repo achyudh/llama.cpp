@@ -26,16 +26,25 @@ struct ggml_cuda_graph_levels {
         uintptr_t hi;
     };
 
+    struct fill_range {
+        const void * layer; // resolve_of[il] base
+        size_t       lo;    // byte offsets within one resolve row
+        size_t       hi;
+    };
+
     struct dispatch {
         bool eligible = true; // may share a level: only kernels, and all they touch is in reads and writes
 
         void * before = nullptr; // last node of the capture before the dispatch (a graph node)
         void * after  = nullptr; // and with it
 
-        std::vector<range>        reads;
-        std::vector<range>        writes;
-        std::vector<const void *> banks; // weights of products that go through a slot table
-        std::vector<void *>       kernels;
+        std::vector<range>      reads;
+        std::vector<range>      writes;
+        bool                    uses_cache         = false; // EXL3 slot or fill table (src[5]/src[6])
+        bool                    pure_cache_read    = false; // EXL3 slot table (src[5]) without fill table (src[6])
+        bool                    cache_fill_unknown = false; // unexpected EXL3 fill view (src[6])
+        std::vector<fill_range> fills;
+        std::vector<void *>     kernels;
     };
 
     struct held_buffer {

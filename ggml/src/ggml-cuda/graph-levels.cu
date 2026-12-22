@@ -114,14 +114,45 @@ void ggml_cuda_graph_levels_end_dispatch(ggml_backend_cuda_context * ctx, const 
         }
         d.eligible = d.eligible && ggml_cuda_graph_levels_allowed(node->op);
         for (int k = 0; k < GGML_MAX_SRC; ++k) {
-            if (node->src[k]) {
-                levels.read(node->src[k]->data, ggml_nbytes(node->src[k]));
+            if (const ggml_tensor * src = node->src[k]) {
+                levels.read(src->data, ggml_nbytes(src));
+                // [TAG_CONVERT_SCRATCH] match ggml_cuda_convert_producer: 1-level view/reshape at offset 0
+                const ggml_tensor * producer =
+                    (src->op == GGML_OP_VIEW || src->op == GGML_OP_RESHAPE) && src->view_src && src->view_offs == 0
+                        ? src->view_src : src;
+                if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(producer)) {
+                    levels.read(scratch->data, ggml_nbytes(scratch));
+                }
             }
         }
         levels.write(node->data, ggml_nbytes(node));
-        // a slot or fill table leads into the bank of the weights, which no tensor covers
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(node)) {
+            levels.write(scratch->data, ggml_nbytes(scratch));
+        }
+        // same-layer fills write disjoint bank columns; non-dark tickets may still be published in earlier layers
+        // ggml_view_2d(resolve_of[il]) collapses view_src to dests (one row of n_cols*n_expert int64s per layer)
         if (node->op == GGML_OP_MUL_MAT_EXL3 && (node->src[5] || node->src[6])) {
-            d.banks.push_back(node->src[0]->data);
+            d.uses_cache = true;
+            if (const ggml_tensor * f = node->src[6]) {
+                const size_t nbytes = f->ne[0] > 0 ? (size_t) f->ne[0] * sizeof(int64_t) : 0;
+                const ggml_tensor * vs = f->view_src;
+                const size_t vs_stride = vs ? vs->nb[1] : 0;
+                const size_t vs_bytes  = vs ? ggml_nbytes(vs) : 0;
+                const size_t col_lo    = vs_stride > 0 ? f->view_offs % vs_stride : 0;
+                const size_t layer_off = f->view_offs - col_lo;
+                if (f->op == GGML_OP_VIEW && vs && vs->data && f->type == GGML_TYPE_I64 &&
+                        f->ne[0] == 3 && f->ne[1] > 0 && f->ne[2] == 1 && f->ne[3] == 1 &&
+                        f->nb[0] == sizeof(int64_t) && f->nb[1] > 0 &&
+                        vs_stride == (size_t) f->ne[1] * f->nb[1] &&
+                        layer_off <= vs_bytes && vs_stride <= vs_bytes - layer_off &&
+                        col_lo <= f->nb[1] && nbytes <= f->nb[1] - col_lo) {
+                    d.fills.push_back({ (const char *) vs->data + layer_off, col_lo, col_lo + nbytes });
+                } else {
+                    d.cache_fill_unknown = true;
+                }
+            } else {
+                d.pure_cache_read = true;
+            }
         }
     }
     levels.open = false;
@@ -142,9 +173,17 @@ static bool ggml_cuda_graph_levels_independent(const ggml_cuda_graph_levels::dis
     if (overlap(a.writes, b.writes) || overlap(a.writes, b.reads) || overlap(b.writes, a.reads)) {
         return false;
     }
-    for (const void * bank : a.banks) {
-        if (std::find(b.banks.begin(), b.banks.end(), bank) != b.banks.end()) {
-            return false;
+    const bool a_has_fill = a.cache_fill_unknown || !a.fills.empty();
+    const bool b_has_fill = b.cache_fill_unknown || !b.fills.empty();
+    if ((a.cache_fill_unknown && b.uses_cache) || (b.cache_fill_unknown && a.uses_cache) ||
+            (a_has_fill && b.pure_cache_read) || (b_has_fill && a.pure_cache_read)) {
+        return false;
+    }
+    for (const ggml_cuda_graph_levels::fill_range & fa : a.fills) {
+        for (const ggml_cuda_graph_levels::fill_range & fb : b.fills) {
+            if (fa.layer != fb.layer || (fa.lo < fb.hi && fb.lo < fa.hi)) {
+                return false;
+            }
         }
     }
     return true;
