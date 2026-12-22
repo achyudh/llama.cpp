@@ -2548,9 +2548,6 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (lending_claim) {
-        lending_claim(get_size());
-    }
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -2567,6 +2564,10 @@ const slot_info_vec_t *   sinfos_in) {
 
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
+    }
+
+    if (lending_claim) {
+        lending_claim(get_size());
     }
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]

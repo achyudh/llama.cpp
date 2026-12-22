@@ -1,3 +1,4 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
@@ -269,6 +270,35 @@ int main() {
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
         }
+    }
+
+    {
+        struct empty_reader : llama_io_read_i {
+            uint32_t words[2] = { 1, 0 }; // n_stream = 1, cell_count = 0
+            size_t pos = 0;
+            void read(void * dst, size_t size) override {
+                GGML_ASSERT(pos + size <= sizeof(words));
+                std::copy_n(reinterpret_cast<const uint8_t *>(words) + pos, size, static_cast<uint8_t *>(dst));
+                pos += size;
+            }
+            void read_tensor(ggml_tensor *, size_t, size_t) override { GGML_ASSERT(false); }
+            size_t n_bytes() override { return pos; }
+        };
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        uint32_t claimed = 0;
+        kv.set_lending_claim([&](uint32_t n) { claimed = n; });
+
+        empty_reader partial_skip;
+        kv.state_read_sinfo(partial_skip, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, nullptr, nullptr);
+        GGML_ASSERT(claimed == 0);
+
+        empty_reader full_seq;
+        kv.state_read_sinfo(full_seq, 0, 0, nullptr, nullptr);
+        GGML_ASSERT(claimed == kv.get_size());
     }
 
     llama_backend_free();
