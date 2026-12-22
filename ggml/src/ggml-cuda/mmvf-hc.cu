@@ -88,12 +88,11 @@ static __global__ void mul_mat_vec_hc_warp(
     }
 }
 
-// mul_mat_vec_hc_warp reduces each (group, column) partial with warp_reduce_sum (xor 16, 8, 4, 2, 1): every lane ends with
-// the same sum, a fixed tree that pairs lanes by bit 4, then 3, 2, 1, 0 (each pair sum is commutative, so bitwise equal).
-// Here the 5*ncols partials of a lane are padded to 32 values; at offset o a lane keeps the half of its values whose index
-// has bit o equal to its own lane bit and adds the partner's copy of each: the same pairs in the same order, so lane l ends
-// holding the full tree sum of value l in 16 + 8 + 4 + 2 + 1 = 31 shuffles. Lane j then gathers its column's five group sums
-// and replays the final 32-lane butterfly of the original in registers, zero lanes included (x + 0.0f keeps -0.0 handling).
+// mul_mat_vec_hc_warp reduces each (group, column) partial with warp_reduce_sum: every lane ends with the same sum, a fixed
+// tree that pairs lanes by bits 0, 1, 2, 3, 4 on HIP (XOR 16, 8, 4, 2, 1 elsewhere).
+// Here the 5*ncols partials of a lane are padded to 32 values; each stage pairs the lane and local index bits in that order,
+// so lane l ends holding the full tree sum of value l in 16 + 8 + 4 + 2 + 1 = 31 shuffles. Lane j then gathers its column's
+// five group sums and replays the final 32-lane butterfly of the original in registers, zero lanes included.
 template<typename W, int ncols_dst, int rows_per_warp>
 static __global__ void mul_mat_vec_hc_scatter(
         const W * weights, const float * input, float * dst,
@@ -139,12 +138,15 @@ static __global__ void mul_mat_vec_hc_scatter(
             }
 #pragma unroll
             for (int k = 0; k < 5; ++k) {
-                const int offset = 16 >> k; // a constant per unrolled stage, so v stays in registers
+                const int offset = 1 << k; // HIP DPP order on gfx1201: 1, 2, 4, 8, 16
+                const int pairs  = 16 >> k;
                 const bool upper = lane & offset;
 #pragma unroll
-                for (int i = 0; i < offset; ++i) {
-                    const float send = upper ? v[i] : v[i + offset];
-                    const float keep = upper ? v[i + offset] : v[i];
+                for (int i = 0; i < pairs; ++i) {
+                    const float lo = v[2*i];
+                    const float hi = v[2*i + 1];
+                    const float send = upper ? lo : hi;
+                    const float keep = upper ? hi : lo;
                     v[i] = keep + __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, send, offset, warp_size);
                 }
             }
@@ -155,14 +157,14 @@ static __global__ void mul_mat_vec_hc_scatter(
             for (int group = 0; group < 5; ++group) {
                 t[group] = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, v[0], j*5 + group, warp_size);
             }
-            // the original's final warp_reduce_sum over (T0..T4, 0, ..., 0) as lane 0 computes it (all lanes agree): offsets 16
-            // and 8 add zero lanes to each sum, offset 4 pairs lanes 0+4, 1+5, 2+6, 3+7 (lanes 5-7 hold zeros), then 2 and 1
+            // the original's final ascending warp_reduce_sum over (T0..T4, 0, ..., 0) as lane 0 computes it
             const float zero = 0.0f;
-#pragma unroll
-            for (int group = 0; group < 5; ++group) {
-                t[group] = (t[group] + zero) + zero;
-            }
-            const float sum = ((t[0] + t[4]) + (t[2] + zero)) + ((t[1] + zero) + (t[3] + zero));
+            const float a01 = t[0] + t[1];
+            const float a23 = t[2] + t[3];
+            const float a45 = t[4] + zero;
+            const float b03 = a01 + a23;
+            const float b47 = a45 + zero;
+            const float sum = (((b03 + b47) + zero) + zero);
             if (lane < ncols_dst) {
                 dst[int64_t(lane)*stride_col_dst + row] = sum;
             }
