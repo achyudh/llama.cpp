@@ -94,6 +94,7 @@ public:
     void retire_compute(ggml_backend_buffer_t buffer) override;
     void fit_compute_shared(ggml_backend_buffer_t buffer, size_t planned) override;
     void attach_kv(llama_kv_cache & kv) override;
+    void set_before_reclaim(std::function<void()> fn) override { before_reclaim = std::move(fn); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -202,6 +203,7 @@ private:
     std::vector<ggml_tensor *> kv_tensors;
     uint32_t                   kv_bound = UINT32_MAX;
     uint64_t                   kv_returned = 0; // slots given back
+    std::function<void()>      before_reclaim;
     void claim_kv(uint32_t n);
 
     void register_host_experts();
@@ -1002,6 +1004,9 @@ void llama_moe_cache_exl3_impl::retire_compute(ggml_backend_buffer_t buffer) {
     for (auto & g : groups) {
         if (g->compute.buffer == buffer && buffer != nullptr) {
             if (!retired) {
+                if (before_reclaim) {
+                    before_reclaim();
+                }
                 ggml_backend_synchronize(backend);
                 retired = true;
             }
@@ -1030,6 +1035,9 @@ void llama_moe_cache_exl3_impl::claim_kv(uint32_t n) {
             continue;
         }
         if (!synced) {
+            if (before_reclaim) {
+                before_reclaim();
+            }
             ggml_backend_synchronize(backend);
             synced = true;
         }

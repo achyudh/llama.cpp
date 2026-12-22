@@ -3,6 +3,7 @@
 #include "llama-moe-cache.h"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -74,6 +75,8 @@ public:
     virtual void fit_compute_shared(ggml_backend_buffer_t buffer, size_t planned) = 0;
     // - the attention KV rows past the cells in use, for as long as the cache lives (once, after both are made)
     virtual void attach_kv(llama_kv_cache & kv) = 0;
+    // called before compute or KV slots are reclaimed (drains external readers such as expert stream reuse)
+    virtual void set_before_reclaim(std::function<void()> fn) = 0;
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 };

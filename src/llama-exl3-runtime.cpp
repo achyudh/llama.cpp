@@ -56,12 +56,19 @@ llama_exl3_runtime_ptr llama_exl3_runtime::create(
         }
     }
     rt->stream = llama_expert_stream_create(model, backends);
+    if (rt->cache && rt->stream) {
+        rt->cache->set_before_reclaim([s = rt->stream.get()]() { s->close_sources(); });
+    }
     rt->ngram_on = llama_get_env_settings().ngram_overlap && model.exl3_ngram_bits && model.per_layer_tok_embd;
     rt->n_ubatch = cparams.n_ubatch;
     return rt;
 }
 
-llama_exl3_runtime::~llama_exl3_runtime() = default;
+llama_exl3_runtime::~llama_exl3_runtime() {
+    if (cache) {
+        cache->set_before_reclaim({});
+    }
+}
 
 void llama_exl3_runtime::begin_ubatch(int64_t n_tokens) {
     copy_ids = nullptr;
