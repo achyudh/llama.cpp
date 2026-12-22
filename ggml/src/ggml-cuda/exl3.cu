@@ -2,6 +2,7 @@
 #include "gemm-wmma.cuh"
 #include "ggml-exl3.h"
 #include "unary.cuh"
+#include <atomic>
 
 #ifdef GGML_USE_HIP
 // copies of an expert stream group (ggml_backend_exl3_stream_upload): the packed experts, each from its cache slot or
@@ -517,6 +518,77 @@ static __global__ void exl3_transform_pair(ggml_cuda_exl3_args a, ggml_cuda_exl3
     if (row < a.assignments) { exl3_transform_row<float, input>(a, row, row, column_tile); }
 }
 
+// Dense projections of 1-8 rows with the output transform folded into the last block of each 128-column group.
+// Counters come from a ring and are reset by that block; assumes no concurrent replay of the same graph on another stream.
+#define EXL3_FUSED_TICKETS 65536
+#define EXL3_FUSED_GROUPS  64 // counters per launch: up to 8192 output columns
+static __device__ uint32_t exl3_fused_tickets[EXL3_FUSED_TICKETS];
+
+static uint32_t exl3_fused_ticket_base() {
+    static std::atomic<uint32_t> next{0};
+    return (next.fetch_add(1, std::memory_order_relaxed) % (EXL3_FUSED_TICKETS / EXL3_FUSED_GROUPS)) * EXL3_FUSED_GROUPS;
+}
+
+// blocks [0, tiles_a) are a's column tiles, the rest b's (a single projection passes b = a and tiles_a = a.n / 16)
+template<int bits_x2, int rows, bool pair>
+static __global__ void exl3_matrix_fused(ggml_cuda_exl3_args a, ggml_cuda_exl3_args b, int tiles_a, uint32_t tickets) {
+    __shared__ bool last;
+    const bool second = blockIdx.x >= tiles_a;
+    const ggml_cuda_exl3_args & p = second ? b : a;
+    const int column_tile = blockIdx.x - (second ? tiles_a : 0);
+    const int warp = threadIdx.x / 32;
+    exl3_matrix_rows_body<bits_x2, rows, pair>(p, column_tile);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        uint32_t * counter = exl3_fused_tickets + tickets + blockIdx.x / 8;
+        last = atomicAdd(counter, 1u) == 7;
+        if (last) { atomicExch(counter, 0u); }
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __threadfence();
+    for (int r = warp; r < rows; r += 4) { exl3_transform_row<float, false>(p, r, r, column_tile / 8); }
+}
+
+template<int bits_x2, bool pair>
+static void exl3_matrix_fused_launch(const ggml_cuda_exl3_args & a, const ggml_cuda_exl3_args & b, bool two, cudaStream_t stream) {
+    const int tiles_a = a.n / 16, blocks = tiles_a + (two ? b.n / 16 : 0);
+    const uint32_t tickets = exl3_fused_ticket_base();
+    switch (a.assignments) {
+        case 1: exl3_matrix_fused<bits_x2, 1, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 2: exl3_matrix_fused<bits_x2, 2, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 3: exl3_matrix_fused<bits_x2, 3, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 4: exl3_matrix_fused<bits_x2, 4, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 5: exl3_matrix_fused<bits_x2, 5, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 6: exl3_matrix_fused<bits_x2, 6, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 7: exl3_matrix_fused<bits_x2, 7, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        case 8: exl3_matrix_fused<bits_x2, 8, pair><<<blocks, 128, 0, stream>>>(a, b, tiles_a, tickets); break;
+        default: GGML_ABORT("EXL3 fused projections require 1-8 rows");
+    }
+}
+
+static bool exl3_fused_ok(const ggml_cuda_exl3_args & a, const ggml_cuda_exl3_args * b) {
+    const int groups = (a.n + (b ? b->n : 0)) / 128;
+    return !a.ids && !a.slots && !a.fills && !a.perm && a.experts >= 1 && a.assignments >= 1 && a.assignments <= 8 &&
+        !(a.k % 128) && !(a.n % 128) && (!b || !(b->n % 128)) && groups <= EXL3_FUSED_GROUPS;
+}
+
+static void exl3_matrix_fused_dispatch(const ggml_cuda_exl3_args & a, const ggml_cuda_exl3_args & b, bool two, cudaStream_t stream) {
+    switch (a.bits_x2) {
+        case 7:  exl3_matrix_fused_launch<7,  false>(a, b, two, stream); break;
+        case 8:  exl3_matrix_fused_launch<8,  false>(a, b, two, stream); break;
+        case 10: exl3_matrix_fused_launch<10, true >(a, b, two, stream); break;
+        case 12: exl3_matrix_fused_launch<12, true >(a, b, two, stream); break;
+        case 14: exl3_matrix_fused_launch<14, true >(a, b, two, stream); break;
+        case 16: exl3_matrix_fused_launch<16, true >(a, b, two, stream); break;
+        default: GGML_ABORT("Unsupported EXL3 rate");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template<int bits, bool paired, bool unequal = false>
 static void exl3_matrix_pair_launch(const ggml_cuda_exl3_args & a, const ggml_cuda_exl3_args & b, cudaStream_t stream) {
     const dim3 grid(unequal ? a.n / 16 + b.n / 16 : a.n / 16, unequal ? 1 : 2);
@@ -536,6 +608,12 @@ void ggml_cuda_exl3_pair_launch(const ggml_cuda_exl3_args & a, const ggml_cuda_e
     GGML_ASSERT(a.assignments >= 1 && a.assignments <= 5 && a.k > 0 && a.k % 128 == 0 &&
                 a.n > 0 && b.n > 0 && a.n % 128 == 0 && b.n % 128 == 0);
     GGML_ASSERT(!a.ids && !b.ids && !a.slots && !b.slots && !a.fills && !b.fills && !a.perm && !b.perm);
+    if (stage == GGML_EXL3_ALL && exl3_fused_ok(a, &b)) {
+        const dim3 grid(a.k / 128, (a.assignments + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS, 2);
+        exl3_transform_pair<true><<<grid, 128, 0, stream>>>(a, b);
+        exl3_matrix_fused_dispatch(a, b, true, stream);
+        return;
+    }
     if (stage == GGML_EXL3_INPUT || stage == GGML_EXL3_ALL) {
         const dim3 grid(a.k / 128, (a.assignments + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS, 2);
         exl3_transform_pair<true><<<grid, 128, 0, stream>>>(a, b);
@@ -659,6 +737,12 @@ static void exl3_matrix_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mod
 
 void ggml_cuda_exl3_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mode mode,
                           ggml_cuda_exl3_stage stage, cudaStream_t stream) {
+    if (stage == GGML_EXL3_ALL && mode == GGML_EXL3_F32_ROWS && exl3_fused_ok(a, nullptr)) {
+        const dim3 grid(a.k / 128, (a.assignments + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS);
+        exl3_transform<float, true><<<grid, 32 * EXL3_TRANSFORM_ROWS, 0, stream>>>(a);
+        exl3_matrix_fused_dispatch(a, a, false, stream);
+        return;
+    }
     if (stage == GGML_EXL3_INPUT || stage == GGML_EXL3_ALL) {
         const dim3 grid(a.k / 128, (a.assignments + EXL3_TRANSFORM_ROWS - 1) / EXL3_TRANSFORM_ROWS);
         if (mode == GGML_EXL3_F16_DOT) { exl3_transform<half, true><<<grid, 32 * EXL3_TRANSFORM_ROWS, 0, stream>>>(a); }
