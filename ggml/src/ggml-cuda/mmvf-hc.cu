@@ -181,10 +181,9 @@ static __global__ void mul_mat_vec_hc_scatter(
 // Here each of the 128 threads carries two of those streams: a 16-thread subgroup holds one original warp. Returns the
 // sum of column j of row r in out[r] of lane j < ncols_dst of the first warp (the other lanes get 0). With nrows > 1 the
 // block reduces consecutive rows (stride_row apart) from each load of the inputs, every row in the same order.
-// pair_first: the order of mul_mat_vec_f's warp_reduce_sum on HIP now, whose DPP steps pair lanes 1, 2, 4, 8 and 16 apart
-// in that order, so the two streams of a thread (original lanes 2t, 2t + 1) add first; without it the order of the XOR
-// shuffles from 16 down to 1 that this kernel was written for, which Flash-Next's 10240 columns keep (its outputs).
-template<typename W, int ncols_dst, int nrows, int pairs, bool pair_first = false>
+// The order of mul_mat_vec_f's warp_reduce_sum on HIP: the two streams of a thread (original lanes 2t, 2t + 1) add
+// first, then the 16-thread subgroup reduces with warp_reduce_sum.
+template<typename W, int ncols_dst, int nrows, int pairs>
 static __device__ __forceinline__ void mul_mat_vec_hc_reduce_rows(
         const W * w, int stride_row, const float * input, int stride_col_input, float (&out)[nrows]) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -240,20 +239,9 @@ static __device__ __forceinline__ void mul_mat_vec_hc_reduce_rows(
     for (int i = 0; i < nrows; ++i) {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
-            float value;
-            if constexpr (pair_first) {
-                // the stream pair first, then the subgroup's steps 2..16 of the original
-                value = warp_reduce_sum<warp_size/streams>((__low2float(sum[i][j][0]) + __high2float(sum[i][j][0])) +
-                                                           (__low2float(sum[i][j][1]) + __high2float(sum[i][j][1])));
-            } else {
-                float v[streams];
-#pragma unroll
-                for (int r = 0; r < streams; ++r) {
-                    v[r] = warp_reduce_sum<warp_size/streams>(__low2float(sum[i][j][r]) + __high2float(sum[i][j][r]));
-                }
-                // The subgroup keeps XOR steps 16/8/4/2; the local sum keeps the final XOR 1 step.
-                value = v[0] + v[1];
-            }
+            // the stream pair first, then the subgroup's steps 2..16 of the original
+            const float value = warp_reduce_sum<warp_size/streams>((__low2float(sum[i][j][0]) + __high2float(sum[i][j][0])) +
+                                                                    (__low2float(sum[i][j][1]) + __high2float(sum[i][j][1])));
             if (lane % (warp_size/streams) == 0) { partial[i][j][tid/(warp_size/streams)] = value; }
             if (tid >= 8 && tid < warp_size) { partial[i][j][tid] = 0.0f; }
         }
@@ -272,7 +260,7 @@ static __device__ __forceinline__ void mul_mat_vec_hc_reduce_rows(
     }
 }
 
-template<typename W, int ncols_dst, int nrows, int pairs = 5120, bool pair_first = false>
+template<typename W, int ncols_dst, int nrows, int pairs = 5120>
 static __global__ void mul_mat_vec_hc_reduce(
         const W * weights, const float * input, float * dst,
         int stride_row, int stride_col_input, int stride_col_dst) {
@@ -281,7 +269,7 @@ static __global__ void mul_mat_vec_hc_reduce(
 #ifdef FP16_AVAILABLE
         const int row0 = blockIdx.x*nrows;
         float value[nrows];
-        mul_mat_vec_hc_reduce_rows<W, ncols_dst, nrows, pairs, pair_first>(weights + int64_t(row0)*stride_row, stride_row, input, stride_col_input, value);
+        mul_mat_vec_hc_reduce_rows<W, ncols_dst, nrows, pairs>(weights + int64_t(row0)*stride_row, stride_row, input, stride_col_input, value);
         if (threadIdx.x < ncols_dst) {
 #pragma unroll
             for (int i = 0; i < nrows; ++i) { dst[int64_t(threadIdx.x)*stride_col_dst + row0 + i] = value[i]; }
@@ -297,7 +285,7 @@ static __global__ void mul_mat_vec_hc_reduce(
 // The down projection of a hyper-connection mix followed by scale_f32<silu> (rows 0 .. n_down - 1) and the inject
 // projection of the same input (the remaining blocks), in one launch. Each row is reduced as mul_mat_vec_hc_reduce
 // reduces it, which is also the block kernel's order for the 10240- (8192-) column inject rows. Down blocks reduce nrows rows.
-template<typename W, int ncols_dst, int nrows, int pairs, bool pair_first>
+template<typename W, int ncols_dst, int nrows, int pairs>
 static __global__ void mul_mat_vec_hc_down_inject(
         const W * w_down, const half * w_inject, const float * input, float * down_dst, float * inject_dst,
         int n_down, int stride_row_down, int stride_row_inject, int stride_col_input, int stride_col_down,
@@ -310,7 +298,7 @@ static __global__ void mul_mat_vec_hc_down_inject(
         if ((int) blockIdx.x < n_down_blocks) {
             const int row0 = blockIdx.x*nrows;
             float value[nrows];
-            mul_mat_vec_hc_reduce_rows<W, ncols_dst, nrows, pairs, pair_first>(w_down + int64_t(row0)*stride_row_down, stride_row_down, input, stride_col_input, value);
+            mul_mat_vec_hc_reduce_rows<W, ncols_dst, nrows, pairs>(w_down + int64_t(row0)*stride_row_down, stride_row_down, input, stride_col_input, value);
             if (j < ncols_dst) {
 #pragma unroll
                 for (int i = 0; i < nrows; ++i) {
@@ -320,7 +308,7 @@ static __global__ void mul_mat_vec_hc_down_inject(
         } else {
             const int row = blockIdx.x - n_down_blocks;
             float value[1];
-            mul_mat_vec_hc_reduce_rows<half, ncols_dst, 1, pairs, pair_first>(w_inject + int64_t(row)*stride_row_inject, stride_row_inject, input, stride_col_input, value);
+            mul_mat_vec_hc_reduce_rows<half, ncols_dst, 1, pairs>(w_inject + int64_t(row)*stride_row_inject, stride_row_inject, input, stride_col_input, value);
             if (j < ncols_dst) {
                 inject_dst[int64_t(j)*stride_col_inject + row] = value[0];
             }
@@ -370,7 +358,7 @@ static bool hc_f16_launch(int device, const half * x, const float * y, float * d
         return true;
     }
     if (ncols == 8192 && nrows == 256 && aligned && mul_mat_vec_f_block_size(8192, device) == 256) {
-        mul_mat_vec_hc_reduce<half, ncols_dst, 1, 4096, true><<<dim3(nrows), 128, 0, stream>>>(x, y, dst, stride_row, stride_col_y, stride_col_dst);
+        mul_mat_vec_hc_reduce<half, ncols_dst, 1, 4096><<<dim3(nrows), 128, 0, stream>>>(x, y, dst, stride_row, stride_col_y, stride_col_dst);
         CUDA_CHECK(cudaGetLastError());
         return true;
     }
@@ -399,10 +387,10 @@ static void hc_down_inject_launch_rows(
         const W * wd, int srd, const half * wi, int sri, int n_inject, int n_down, const float * y, int scy, float * dd, float * di,
         float scale, float bias, cudaStream_t stream) {
     if (n_down == 320) {
-        mul_mat_vec_hc_down_inject<W, ncols_dst, nrows, 5120, false><<<dim3(n_down/nrows + n_inject), 128, 0, stream>>>(
+        mul_mat_vec_hc_down_inject<W, ncols_dst, nrows, 5120><<<dim3(n_down/nrows + n_inject), 128, 0, stream>>>(
             wd, wi, y, dd, di, n_down, srd, sri, scy, n_down, n_inject, scale, bias);
     } else {
-        mul_mat_vec_hc_down_inject<W, ncols_dst, nrows, 4096, true><<<dim3(n_down/nrows + n_inject), 128, 0, stream>>>(
+        mul_mat_vec_hc_down_inject<W, ncols_dst, nrows, 4096><<<dim3(n_down/nrows + n_inject), 128, 0, stream>>>(
             wd, wi, y, dd, di, n_down, srd, sri, scy, n_down, n_inject, scale, bias);
     }
 }
