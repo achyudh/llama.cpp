@@ -369,7 +369,7 @@ static __global__ void exl3_matrix_fragment(ggml_cuda_exl3_args a) {
 }
 
 // Matching assignments share fragment decoding, with each row keeping the original FMA and reduction order.
-template<int bits_x2, int rows, bool fill = false>
+template<int bits_x2, int rows, bool fill = false, bool pair = false>
 static __global__ void exl3_matrix_routed_rows(ggml_cuda_exl3_args a) {
     __shared__ float partial[4][rows][16];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -390,7 +390,7 @@ static __global__ void exl3_matrix_routed_rows(ggml_cuda_exl3_args a) {
         matches &= matches - 1;
     }
     if (count == 1) {
-        exl3_matrix_fragment_body<bits_x2, false, false, fill>(a, assignment);
+        exl3_matrix_fragment_body<bits_x2, false, pair, fill>(a, assignment);
         return;
     }
     const bool valid = expert >= 0 && expert < a.experts;
@@ -409,7 +409,7 @@ static __global__ void exl3_matrix_routed_rows(ggml_cuda_exl3_args a) {
                 auto * target = destination ? (uint32_t *) (intptr_t) destination[0] + (size_t(kt)*(a.n/16) + blockIdx.x)*(4*bits_x2) : nullptr;
                 ggml_cuda_exl3_fragment_fill<bits_x2>(tile, lane, w, target);
             } else {
-                ggml_cuda_exl3_fragment<bits_x2>(tile, lane, w);
+                ggml_cuda_exl3_fragment<bits_x2, pair>(tile, lane, w);
             }
 #pragma unroll
             for (int r = 0; r < rows; ++r) {
@@ -647,12 +647,10 @@ static void exl3_matrix_launch(const ggml_cuda_exl3_args & a, ggml_cuda_exl3_mod
         }
     }
     const dim3 grid(a.n / 16, a.assignments);
-    if constexpr (bits_x2 == 7 || bits_x2 == 8) {
-        if (a.ids && a.assignments > a.used && a.assignments <= 64 &&
-                (mode == GGML_EXL3_F32_FRAGMENT || mode == GGML_EXL3_F32_ROWS)) {
-            exl3_matrix_routed_rows<bits_x2, 4, fill><<<grid, 128, 0, stream>>>(a);
-            return;
-        }
+    if (a.ids && a.assignments > a.used && a.assignments <= 64 &&
+            (mode == GGML_EXL3_F32_FRAGMENT || mode == GGML_EXL3_F32_ROWS)) {
+        exl3_matrix_routed_rows<bits_x2, 4, fill, pair><<<grid, 128, 0, stream>>>(a);
+        return;
     }
     if (mode == GGML_EXL3_F16_DOT) { exl3_matrix_fragment<bits_x2, true, pair, fill><<<grid, 128, 0, stream>>>(a); }
     else if (mode == GGML_EXL3_F32_FRAGMENT || mode == GGML_EXL3_F32_ROWS) { exl3_matrix_fragment<bits_x2, false, pair, fill><<<grid, 128, 0, stream>>>(a); }
