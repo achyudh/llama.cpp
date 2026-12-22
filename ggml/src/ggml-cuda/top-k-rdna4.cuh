@@ -82,11 +82,12 @@ static __global__ void top_k_few_rows(const float * src, int * dst, int ncols, i
     }
 }
 
-// the indexer selection of a verify (2-8 rows, k 512) in one block per row on RDNA4; false (nothing launched) otherwise
+// a selection of 1-8 rows above the bitonic width (the indexer of a draft or verify) in one block per row on RDNA4; false
+// (nothing launched) otherwise
 static bool ggml_cuda_top_k_few_rows(int device, const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) &&
-            nrows >= 2 && nrows <= 8 && ncols >= 4096 && ncols <= 32768 && k == 512) {
+            nrows >= 1 && nrows <= 8 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= 32768 && k <= ncols) {
         if (ncols <= 8192) { top_k_few_rows<256><<<nrows, 256, 0, stream>>>(src, dst, ncols, k); }
         else { top_k_few_rows<1024><<<nrows, 1024, 0, stream>>>(src, dst, ncols, k); }
         CUDA_CHECK(cudaGetLastError());
