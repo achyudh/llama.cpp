@@ -479,6 +479,12 @@ static __global__ void fs_attend_pair(
     constexpr int NT       = G*WARP_SIZE;
     constexpr int K_STRIDE = D/2 + 1;     // float2 per staged K row
     constexpr int GROUPS   = D/8;         // 8-element groups per row
+    // Q8_0 K and V are staged raw: a row's quants as words, then its scales two per word; d*q is exact in FP32, so the
+    // values dequantized where they are used are those of fs_frag::dequant. K rows (a lane per row) have an odd stride,
+    // V rows (a lane per element group) an even one for 8-byte reads
+    constexpr bool RAW     = type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0;
+    constexpr int RK       = D/4 + D/64 + 1;
+    constexpr int RV       = D/4 + D/64 + 2;
 
     const int split   = blockIdx.x;
     const int n_split = gridDim.x;
@@ -488,8 +494,10 @@ static __global__ void fs_attend_pair(
     const int lane    = threadIdx.x % WARP_SIZE;
     const int g       = threadIdx.x / WARP_SIZE; // the wave's query head within the KV head's group
 
-    __shared__ float2 sk[2*FS_ROWS][K_STRIDE];
-    __shared__ float sv[FS_ROWS][D];
+    __shared__ float2 sk[RAW ? 1 : 2*FS_ROWS][K_STRIDE];
+    __shared__ float sv[RAW ? 1 : FS_ROWS][D];
+    __shared__ uint32_t rk[RAW ? 2*FS_ROWS : 1][RK];
+    __shared__ __attribute__((aligned(8))) uint32_t rv[RAW ? FS_ROWS : 1][RV];
     __shared__ float smask[2*FS_ROWS];
 
     // the wave's query head at a wave-uniform address, read through the scalar cache in place of a copy in LDS
@@ -518,13 +526,21 @@ static __global__ void fs_attend_pair(
             const int r  = it / GROUPS;
             const int e0 = (it % GROUPS)*8;
             const int c  = list[rc + r];
-            float x[8];
             fs_frag<type_V, 8> fv;
             fv.load(Vh + c*nbv1, e0);
-            fv.dequant(x);
+            if constexpr (RAW) {
+                rv[r][e0/4 + 0] = (uint32_t) fv.u[0] | (uint32_t) fv.u[1] << 16;
+                rv[r][e0/4 + 1] = (uint32_t) fv.u[2] | (uint32_t) fv.u[3] << 16;
+                if (e0 % QK8_0 == 0) {
+                    ((uint16_t *) &rv[r][D/4])[e0/QK8_0] = fv.d;
+                }
+            } else {
+                float x[8];
+                fv.dequant(x);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                sv[r][e0 + i] = x[i];
+                for (int i = 0; i < 8; ++i) {
+                    sv[r][e0 + i] = x[i];
+                }
             }
         }
     };
@@ -545,9 +561,23 @@ static __global__ void fs_attend_pair(
         }
         for (int r = 0; r < nr; ++r) {
             const float pr = __shfl_sync(GGML_CUDA_FULL_THREAD_MASK, p, r, WARP_SIZE);
+            if constexpr (RAW) {
+                static_assert(EPL % 4 == 0 && QK8_0 % EPL == 0, "a lane's elements are whole words of one block");
+                const float df = __half2float(__ushort_as_half(((const uint16_t *) &rv[r][D/4])[lane*EPL/QK8_0]));
+                uint32_t q[EPL/4];
 #pragma unroll
-            for (int i = 0; i < EPL; ++i) {
-                acc[i] = fmaf(pr, sv[r][lane*EPL + i], acc[i]);
+                for (int w = 0; w < EPL/4; ++w) {
+                    q[w] = rv[r][lane*EPL/4 + w];
+                }
+#pragma unroll
+                for (int i = 0; i < EPL; ++i) {
+                    acc[i] = fmaf(pr, df*(float) (int8_t) (q[i/4] >> 8*(i % 4)), acc[i]);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < EPL; ++i) {
+                    acc[i] = fmaf(pr, sv[r][lane*EPL + i], acc[i]);
+                }
             }
         }
     };
@@ -562,13 +592,21 @@ static __global__ void fs_attend_pair(
             const int r  = it / GROUPS;
             const int e0 = (it % GROUPS)*8;
             const int c  = list[rb + r];
-            float x[8];
             fs_frag<type_K, 8> fk;
             fk.load(Kh + c*nbk1, e0);
-            fk.dequant(x);
+            if constexpr (RAW) {
+                rk[r][e0/4 + 0] = (uint32_t) fk.u[0] | (uint32_t) fk.u[1] << 16;
+                rk[r][e0/4 + 1] = (uint32_t) fk.u[2] | (uint32_t) fk.u[3] << 16;
+                if (e0 % QK8_0 == 0) {
+                    ((uint16_t *) &rk[r][D/4])[e0/QK8_0] = fk.d;
+                }
+            } else {
+                float x[8];
+                fk.dequant(x);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                sk[r][e0/2 + i] = make_float2(x[2*i], x[2*i + 1]);
+                for (int i = 0; i < 4; ++i) {
+                    sk[r][e0/2 + i] = make_float2(x[2*i], x[2*i + 1]);
+                }
             }
             if (e0 == 0) {
                 smask[r] = mrow ? __half2float(mrow[c]) : 0.0f;
@@ -582,9 +620,21 @@ static __global__ void fs_attend_pair(
         float s = -INFINITY;
         if (live) {
             float t = 0.0f;
+            if constexpr (RAW) {
+                for (int b = 0; b < D/QK8_0; ++b) {
+                    const float df = __half2float(__ushort_as_half(((const uint16_t *) &rk[lane][D/4])[b]));
+#pragma unroll
+                    for (int w = b*QK8_0/4; w < (b + 1)*QK8_0/4; ++w) {
+                        const uint32_t q = rk[lane][w];
+                        t = fs_dot2(qw[2*w + 0], make_float2(df*(float) (int8_t) q, df*(float) (int8_t) (q >> 8)), t);
+                        t = fs_dot2(qw[2*w + 1], make_float2(df*(float) (int8_t) (q >> 16), df*(float) (int8_t) (q >> 24)), t);
+                    }
+                }
+            } else {
 #pragma unroll 8
-            for (int d2 = 0; d2 < D/2; ++d2) {
-                t = fs_dot2(qw[d2], sk[lane][d2], t);
+                for (int d2 = 0; d2 < D/2; ++d2) {
+                    t = fs_dot2(qw[d2], sk[lane][d2], t);
+                }
             }
             s = t*scale + smask[lane];
         }
