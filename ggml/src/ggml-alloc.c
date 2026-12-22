@@ -494,12 +494,20 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+struct ggml_gallocr_realloc_cb {
+    ggml_gallocr_t owner;
+    ggml_gallocr_buffer_realloc_callback callback;
+    void * user_data;
+};
+
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
 struct ggml_gallocr_buf_pool {
     int n_users; // the allocators that use the buffers
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
+    struct ggml_gallocr_realloc_cb * realloc_cbs;
+    int n_realloc_cbs;
 };
 
 struct ggml_gallocr {
@@ -509,9 +517,6 @@ struct ggml_gallocr {
     uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
-
-    ggml_gallocr_buffer_realloc_callback callback_buffer_realloc;
-    void * callback_buffer_realloc_data;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -553,6 +558,7 @@ static void ggml_gallocr_buf_pool_release(struct ggml_gallocr_buf_pool * pool) {
             ggml_vbuffer_free(pool->buffers[i]);
         }
     }
+    free(pool->realloc_cbs);
     free(pool->buffers);
     free(pool);
 }
@@ -618,8 +624,30 @@ bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc) {
 }
 
 void ggml_gallocr_set_buffer_realloc_callback(ggml_gallocr_t galloc, ggml_gallocr_buffer_realloc_callback callback, void * user_data) {
-    galloc->callback_buffer_realloc = callback;
-    galloc->callback_buffer_realloc_data = user_data;
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    for (int i = 0; i < pool->n_realloc_cbs; i++) {
+        if (pool->realloc_cbs[i].owner == galloc) {
+            if (callback == NULL) {
+                pool->realloc_cbs[i] = pool->realloc_cbs[--pool->n_realloc_cbs];
+            } else {
+                pool->realloc_cbs[i].callback = callback;
+                pool->realloc_cbs[i].user_data = user_data;
+            }
+            return;
+        }
+    }
+    if (callback == NULL) {
+        return;
+    }
+    struct ggml_gallocr_realloc_cb * next = (struct ggml_gallocr_realloc_cb *) realloc(
+        pool->realloc_cbs, (size_t) (pool->n_realloc_cbs + 1) * sizeof(*next));
+    GGML_ASSERT(next != NULL);
+    pool->realloc_cbs = next;
+    pool->realloc_cbs[pool->n_realloc_cbs++] = (struct ggml_gallocr_realloc_cb) {
+        .owner = galloc,
+        .callback = callback,
+        .user_data = user_data,
+    };
 }
 
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
@@ -628,6 +656,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     }
 
     if (galloc->pool != NULL) {
+        ggml_gallocr_set_buffer_realloc_callback(galloc, NULL, NULL);
         ggml_gallocr_buf_pool_release(galloc->pool);
     }
 
@@ -1020,13 +1049,21 @@ static bool ggml_gallocr_reserve_n_impl(
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
             }
-            if (galloc->callback_buffer_realloc && galloc->buffers[i]) {
-                for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && galloc->buffers[i]->chunks[c]; ++c) {
-                    galloc->callback_buffer_realloc(galloc->buffers[i]->chunks[c], galloc->callback_buffer_realloc_data);
+            struct vbuffer * old_buf = galloc->buffers[i];
+            if (old_buf != NULL) {
+                for (int cb = 0; cb < galloc->pool->n_realloc_cbs; cb++) {
+                    const struct ggml_gallocr_realloc_cb * entry = &galloc->pool->realloc_cbs[cb];
+                    for (int c = 0; c < GGML_VBUFFER_MAX_CHUNKS && old_buf->chunks[c]; ++c) {
+                        entry->callback(old_buf->chunks[c], entry->user_data);
+                    }
+                }
+                ggml_vbuffer_free(old_buf);
+                for (int k = 0; k < galloc->n_buffers; k++) {
+                    if (galloc->buffers[k] == old_buf) {
+                        galloc->buffers[k] = NULL;
+                    }
                 }
             }
-            ggml_vbuffer_free(galloc->buffers[i]);
-            galloc->buffers[i] = NULL;
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {

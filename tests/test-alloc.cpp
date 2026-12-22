@@ -1535,6 +1535,53 @@ static void test_buffer_realloc_callback_and_measurement() {
     GGML_ASSERT(state.calls == 1 && backend.context->buffers.empty());
 }
 
+// A child sharing its parent's buffer pool notifies all registered owners before replacement,
+// and freeing the child removes only the child's callback
+static void test_buffer_realloc_callback_shared_pool() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+
+    auto [small_ctx, small_graph, small_ctx_ptr] = make_context();
+    ggml_tensor * small_out = ggml_dup(small_ctx, make_input_with_size(small_ctx, 32));
+    ggml_gallocr_ptr parent = allocate_graph(small_graph, small_out, &backend.buffer_type);
+    ggml_gallocr_ptr child(ggml_gallocr_new_child(parent.get()));
+
+    struct observer {
+        int calls = 0;
+        ggml_backend_buffer_t last = nullptr;
+    } obs_parent, obs_child;
+
+    auto cb = [](ggml_backend_buffer_t buffer, void * user_data) {
+        observer & obs = *static_cast<observer *>(user_data);
+        obs.calls++;
+        obs.last = buffer;
+    };
+    ggml_gallocr_set_buffer_realloc_callback(parent.get(), cb, &obs_parent);
+    ggml_gallocr_set_buffer_realloc_callback(child.get(), cb, &obs_child);
+
+    auto [med_ctx, med_graph, med_ctx_ptr] = make_context();
+    ggml_tensor * med_out = ggml_dup(med_ctx, make_input_with_size(med_ctx, 1024));
+    ggml_set_output(med_out);
+    ggml_build_forward_expand(med_graph, med_out);
+
+    ggml_backend_buffer_t orig = backend.context->buffers[0];
+    GGML_ASSERT(ggml_gallocr_reserve(child.get(), med_graph));
+    GGML_ASSERT(obs_parent.calls == 1 && obs_parent.last == orig);
+    GGML_ASSERT(obs_child.calls == 1 && obs_child.last == orig);
+
+    // freeing the child unregisters only its own callback
+    child.reset();
+
+    auto [large_ctx, large_graph, large_ctx_ptr] = make_context();
+    ggml_tensor * large_out = ggml_dup(large_ctx, make_input_with_size(large_ctx, 4096));
+    ggml_set_output(large_out);
+    ggml_build_forward_expand(large_graph, large_out);
+
+    ggml_backend_buffer_t second = backend.context->buffers[0];
+    GGML_ASSERT(ggml_gallocr_reserve(parent.get(), large_graph));
+    GGML_ASSERT(obs_parent.calls == 2 && obs_parent.last == second);
+    GGML_ASSERT(obs_child.calls == 1);
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1551,6 +1598,7 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_buffer_realloc_callback_and_measurement", test_buffer_realloc_callback_and_measurement);
+    run("test_buffer_realloc_callback_shared_pool", test_buffer_realloc_callback_shared_pool);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);

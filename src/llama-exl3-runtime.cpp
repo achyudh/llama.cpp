@@ -230,8 +230,10 @@ ggml_tensor * llama_exl3_runtime::alias(ggml_backend_t backend, const ggml_tenso
 }
 
 void llama_exl3_runtime::retire_compute(ggml_backend_buffer_t buffer) {
-    if (cache) {
-        cache->retire_compute(buffer);
+    for (llama_exl3_runtime * rt = this; rt != nullptr; rt = rt->parent) {
+        if (rt->cache) {
+            rt->cache->retire_compute(buffer);
+        }
     }
 }
 
